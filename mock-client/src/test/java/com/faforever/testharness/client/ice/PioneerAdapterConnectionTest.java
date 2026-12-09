@@ -18,9 +18,11 @@ import java.net.Socket;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -191,6 +193,55 @@ final class PioneerAdapterConnectionTest {
 
         assertEquals("Connected", next().path("params").path(0).asText());
         assertEquals("Disconnected", next().path("params").path(0).asText());
+    }
+
+    /**
+     * A notification produced before {@link PioneerAdapterConnection#close()} is delivered by the
+     * time it returns: launch-ice reads whether pioneer's game disconnected right after closing,
+     * and pioneer logs {@code game.disconnected} just before it exits. A slow handler makes the
+     * delivery late enough to tell.
+     */
+    @Test
+    void aNotificationQueuedBeforeCloseIsDeliveredByTheTimeItReturns() {
+        AtomicBoolean gameLeft = new AtomicBoolean();
+        connection.registerNotification(
+                "onConnectionStateChanged",
+                node -> {
+                    sleepQuietly(300);
+                    gameLeft.set("Disconnected".equals(node.path("params").path(0).asText()));
+                });
+
+        connection.acceptAdapterOutput("{\"lifecycle\":\"game.disconnected\"}");
+        connection.close();
+
+        assertTrue(gameLeft.get(), "game.disconnected must be delivered before close returns");
+    }
+
+    /** A handler that closes the connection does not wait on its own delivery thread. */
+    @Test
+    void aHandlerCanCloseTheConnection() throws Exception {
+        CompletableFuture<Long> closedIn = new CompletableFuture<>();
+        connection.registerNotification(
+                "onConnectionStateChanged",
+                node -> {
+                    long start = System.nanoTime();
+                    connection.close();
+                    closedIn.complete(System.nanoTime() - start);
+                });
+
+        connection.acceptAdapterOutput("{\"lifecycle\":\"game.disconnected\"}");
+
+        assertTrue(
+                closedIn.get(5, TimeUnit.SECONDS) < TimeUnit.MILLISECONDS.toNanos(500),
+                "close from a handler must return without waiting for its own delivery");
+    }
+
+    private static void sleepQuietly(final long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Test

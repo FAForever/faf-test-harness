@@ -26,6 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -77,6 +78,9 @@ public final class PioneerAdapterConnection extends IceAdapterConnection {
     /** SLF4J logger; the access token never passes through here. */
     private static final Logger LOG = LoggerFactory.getLogger(PioneerAdapterConnection.class);
 
+    /** How long {@link #close()} waits for the notifications already queued to be delivered. */
+    private static final Duration DELIVERY_DRAIN_TIMEOUT = Duration.ofSeconds(1);
+
     /** How long {@link #connect()} waits for pioneer to dial in, by default. */
     private static final Duration DEFAULT_ACCEPT_WINDOW = Duration.ofSeconds(20);
 
@@ -106,6 +110,11 @@ public final class PioneerAdapterConnection extends IceAdapterConnection {
 
     /** Delivers notifications one at a time, in order. */
     private final ExecutorService delivery;
+
+    /**
+     * {@link #delivery}'s thread, once started, so a handler that closes does not wait on itself.
+     */
+    private volatile Thread deliveryThread;
 
     /** Whether each remote player's link was last reported connected. */
     private final Map<Long, Boolean> linkUp = new ConcurrentHashMap<>();
@@ -176,6 +185,7 @@ public final class PioneerAdapterConnection extends IceAdapterConnection {
                             Thread thread =
                                     new Thread(label.wrap(runnable), "pioneer-notifications");
                             thread.setDaemon(true);
+                            deliveryThread = thread;
                             return thread;
                         });
     }
@@ -603,7 +613,12 @@ public final class PioneerAdapterConnection extends IceAdapterConnection {
         return opened.get() && !disconnectFired.get() && !closeRequested.get();
     }
 
-    /** Closes the connection, which makes pioneer exit, and stops listening. */
+    /**
+     * Closes the connection, which makes pioneer exit, and stops listening. Notifications produced
+     * before the close are still delivered: this waits up to a second for them, so a caller that
+     * reads what a handler recorded after this returns sees the last of them, such as the {@code
+     * game.disconnected} pioneer logged just before it exited. Later ones are dropped.
+     */
     @Override
     public void close() {
         closeRequested.set(true);
@@ -617,6 +632,20 @@ public final class PioneerAdapterConnection extends IceAdapterConnection {
             closeQuietly(current);
         }
         delivery.shutdown();
+        if (Thread.currentThread() == deliveryThread) {
+            // A handler closing the connection: the rest of the queue runs after it returns.
+            return;
+        }
+        try {
+            if (!delivery.awaitTermination(
+                    DELIVERY_DRAIN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
+                LOG.debug(
+                        "notifications still being delivered {}ms after close",
+                        DELIVERY_DRAIN_TIMEOUT.toMillis());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void fireDisconnect(final DisconnectEvent event) {

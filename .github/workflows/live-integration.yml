@@ -657,7 +657,7 @@ jobs:
 
       - name: Set up Go for faf-pioneer
         id: pioneer-go
-        if: steps.pioneer-source.outcome == 'success'
+        if: ${{ !cancelled() && steps.pioneer-source.outcome == 'success' }}
         continue-on-error: true
         uses: actions/setup-go@v6
         timeout-minutes: 5
@@ -667,7 +667,7 @@ jobs:
 
       - name: Build faf-pioneer
         id: pioneer-build
-        if: steps.pioneer-go.outcome == 'success'
+        if: ${{ !cancelled() && steps.pioneer-go.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 10
         working-directory: faf-pioneer
@@ -677,7 +677,7 @@ jobs:
 
       - name: Run a pioneer session through the live lobby (advisory)
         id: pioneer-session
-        if: steps.pioneer-build.outcome == 'success'
+        if: ${{ !cancelled() && steps.pioneer-build.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 12
         env:
@@ -702,8 +702,10 @@ jobs:
           fi
           exit "$code"
 
+      # Advisory too: a failed upload must not fail the job.
       - name: Upload the pioneer session's logs
-        if: steps.pioneer-session.outcome == 'failure'
+        if: ${{ !cancelled() && steps.pioneer-session.outcome == 'failure' }}
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         timeout-minutes: 5
         with:

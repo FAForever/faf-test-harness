@@ -215,10 +215,12 @@ public final class LaunchIceCommand implements Callable<Integer> {
 
         try {
             int earlyCode = adapter.onExit().get(durationSeconds, TimeUnit.SECONDS);
-            // The peer goes first, as on every other path here; terminate() then waits for the
-            // exited adapter's last lines, as above (#495).
-            rpc.close();
+            // The adapter has exited, so here it goes first: terminate() sends no signal and waits
+            // for its last lines, as above (#495), and the peer's close then finishes delivering
+            // the notifications they produced. faf-pioneer's game.disconnected is often among
+            // them, and gameLeft is read only after it arrived.
             adapter.terminate();
+            rpc.close();
             if (pioneer && gameLeft.get()) {
                 // faf-pioneer serves one game and shuts down once that game's connection is gone
                 // (its docs/observability.md, game.disconnected), so this is the run going as
