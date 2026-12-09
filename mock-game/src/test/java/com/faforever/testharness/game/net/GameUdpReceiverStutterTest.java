@@ -94,6 +94,20 @@ final class GameUdpReceiverStutterTest {
         assertEquals(2, stats.highestSequence());
     }
 
+    /** A duplicate is one more datagram, not one more sequence number: sequence 1 is still lost. */
+    @Test
+    void aDuplicateDoesNotHideALoss() throws Exception {
+        forward(0, GameDatagram.BYTES);
+        forward(2, GameDatagram.BYTES);
+        forward(2, GameDatagram.BYTES);
+        assertTrue(await(() -> receiver.received(42) == 3));
+
+        GameUdpReceiver.Stats stats = receiver.stats(42);
+        assertEquals(1, stats.lost(), "sequence 1 never arrived");
+        assertEquals(100.0 / 3, stats.lossPercent(), 0.001);
+        assertEquals(2, stats.uniqueReceived());
+    }
+
     @Test
     void lossIsTheSequenceNumbersThatNeverArrived() throws Exception {
         forward(0, GameDatagram.BYTES);
@@ -116,12 +130,13 @@ final class GameUdpReceiverStutterTest {
     @Test
     void summaryLineIsStableKeyValuePairs() {
         GameUdpReceiver.Stats stats =
-                new GameUdpReceiver.Stats(480, 499, 3, 2, Duration.ofMillis(612), 1, 1.25, 40);
+                new GameUdpReceiver.Stats(
+                        480, 480, 499, 3, 2, Duration.ofMillis(612), 1, 1.25, 40, 1765300000000L);
 
         assertEquals(
                 "peer traffic summary: player=2 sender=1 received=480 highestSequence=499 lost=20"
                         + " lossPercent=4.0 outOfOrder=2 maxGapMs=612 stalls=1 transitAvgMs=1.3"
-                        + " transitMaxMs=40",
+                        + " transitMaxMs=40 lastArrivalEpochMs=1765300000000",
                 GameTrafficSession.summaryLine(2, 1, stats));
     }
 

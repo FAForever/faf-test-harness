@@ -83,6 +83,9 @@ public final class LocalPair {
     /** {@code maxGapMs} in a summary line. */
     private static final Pattern MAX_GAP = Pattern.compile("maxGapMs=(\\d+)");
 
+    /** {@code lastArrivalEpochMs} in a summary line. */
+    private static final Pattern LAST_ARRIVAL = Pattern.compile("lastArrivalEpochMs=(\\d+)");
+
     /** How long one game command to an adapter may take. */
     private static final long COMMAND_TIMEOUT_SECONDS = 5;
 
@@ -191,12 +194,28 @@ public final class LocalPair {
     private final Plan plan;
 
     /**
+     * Wall-clock end of the traffic measurement: the end of {@link Plan#duration()}, before any
+     * process is stopped. {@code 0} until the run gets that far.
+     */
+    private volatile long measurementEndMillis;
+
+    /**
      * Creates a run.
      *
      * @param plan what to run
      */
     public LocalPair(final Plan plan) {
         this.plan = plan;
+    }
+
+    /**
+     * Whether this JVM logs the games' output at INFO, which the {@code traffic} stage reads. A
+     * caller checks it once logging is configured, before any process starts.
+     *
+     * @return {@code true} if the games' traffic lines reach the log
+     */
+    public static boolean trafficCapturable() {
+        return TrafficEvidence.capturable();
     }
 
     /**
@@ -265,13 +284,16 @@ public final class LocalPair {
                 } catch (IOException e) {
                     return "launch: no free ports: " + e.getMessage();
                 }
+                // The connect may take what is left of the pair's budget, not the transport's
+                // default window.
                 player =
                         new Player(
                                 label,
                                 plan.playerIds().get(i),
-                                AdapterConnections.forFlavour(plan.flavour(), ports.rpc()));
+                                AdapterConnections.forFlavour(
+                                        plan.flavour(), ports.rpc(), remaining(deadline)));
                 players.add(player);
-                String failure = start(player, i, ports);
+                String failure = start(player, i, ports, deadline);
                 if (failure != null) {
                     return failure;
                 }
@@ -330,6 +352,7 @@ public final class LocalPair {
                 "pair: traffic flows both ways; running {} s more before stopping the games",
                 plan.duration().toSeconds());
         Thread.sleep(plan.duration().toMillis());
+        measurementEndMillis = System.currentTimeMillis();
         for (Player player : players) {
             if (player.adapter != null && !player.adapter.isAlive()) {
                 return "traffic: player "
@@ -347,11 +370,15 @@ public final class LocalPair {
      * @param player the player
      * @param index its position, for its token file
      * @param ports its ports
+     * @param deadline the {@link System#nanoTime()} by which the connection must be up
      * @return the failure, or {@code null}
      * @throws InterruptedException if interrupted
      */
     private String start(
-            final Player player, final int index, final MultiPeerSession.AdapterPorts ports)
+            final Player player,
+            final int index,
+            final MultiPeerSession.AdapterPorts ports,
+            final long deadline)
             throws InterruptedException {
         IceAdapterSettings base = plan.base();
         IceAdapterSettings settings =
@@ -400,7 +427,7 @@ public final class LocalPair {
         }
         try {
             CompletableFuture.anyOf(link.connect(), player.adapter.onExit())
-                    .get(plan.timeout().toMillis(), TimeUnit.MILLISECONDS);
+                    .get(remaining(deadline).toMillis(), TimeUnit.MILLISECONDS);
         } catch (ExecutionException | TimeoutException e) {
             // Judged below.
         }
@@ -510,24 +537,78 @@ public final class LocalPair {
                             + "'s game logged no traffic summary for player "
                             + other.id;
                 }
-                Matcher gap = MAX_GAP.matcher(line.get());
-                if (plan.maxGapMillis() >= 0
-                        && gap.find()
-                        && Long.parseLong(gap.group(1)) > plan.maxGapMillis()) {
-                    return "stutter: player "
-                            + player.id
-                            + " went "
-                            + gap.group(1)
-                            + " ms without data from player "
-                            + other.id
-                            + ", over the limit of "
-                            + plan.maxGapMillis()
-                            + " ms: "
-                            + line.get();
+                String stutter =
+                        stutter(
+                                plan.maxGapMillis(),
+                                measurementEndMillis,
+                                player.id,
+                                other.id,
+                                line.get());
+                if (stutter != null) {
+                    return stutter;
                 }
             }
         }
         return null;
+    }
+
+    /**
+     * Checks one direction's summary against the gap limit: its longest gap between arrivals, and
+     * the silence from its last arrival to the end of the measurement, which {@code maxGapMs}
+     * cannot show for a stream that stopped and never resumed. The teardown after that end is not
+     * counted, since stopping one game silences the other.
+     *
+     * @param limitMillis the gap limit, or negative for none
+     * @param endMillis the wall-clock end of the measurement, or {@code 0} if unknown
+     * @param receiver the receiving player
+     * @param sender the sending player
+     * @param line the receiver's summary line for that sender
+     * @return the failure, or {@code null}
+     */
+    static String stutter(
+            final long limitMillis,
+            final long endMillis,
+            final long receiver,
+            final long sender,
+            final String line) {
+        if (limitMillis < 0) {
+            return null;
+        }
+        Matcher gap = MAX_GAP.matcher(line);
+        if (gap.find() && Long.parseLong(gap.group(1)) > limitMillis) {
+            return "stutter: player "
+                    + receiver
+                    + " went "
+                    + gap.group(1)
+                    + " ms without data from player "
+                    + sender
+                    + ", over the limit of "
+                    + limitMillis
+                    + " ms: "
+                    + line;
+        }
+        Matcher last = LAST_ARRIVAL.matcher(line);
+        if (endMillis > 0 && last.find()) {
+            long silence = endMillis - Long.parseLong(last.group(1));
+            if (silence > limitMillis) {
+                return "stutter: player "
+                        + receiver
+                        + " had no data from player "
+                        + sender
+                        + " for the last "
+                        + silence
+                        + " ms of the run, over the limit of "
+                        + limitMillis
+                        + " ms: "
+                        + line;
+            }
+        }
+        return null;
+    }
+
+    private static Duration remaining(final long deadline) {
+        return Duration.ofNanos(
+                Math.max(TimeUnit.MILLISECONDS.toNanos(1), deadline - System.nanoTime()));
     }
 
     private static Optional<String> summaryFor(

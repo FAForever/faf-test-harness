@@ -486,16 +486,21 @@ public class IceAdapterLauncher {
     }
 
     /**
-     * The argument list as it may be logged: the value after {@code --access-token} replaced.
+     * The argument list as it may be logged: the token in {@code --access-token VALUE} and in
+     * {@code --access-token=VALUE} replaced. The second form can only come in through {@code
+     * --ice-adapter-extra-args}.
      *
      * @param argv the argument list
      * @return a copy with the token redacted
      */
     static List<String> redacted(final List<String> argv) {
         List<String> copy = new ArrayList<>(argv);
-        for (int i = 0; i < copy.size() - 1; i++) {
-            if ("--access-token".equals(copy.get(i))) {
+        for (int i = 0; i < copy.size(); i++) {
+            String arg = copy.get(i);
+            if ("--access-token".equals(arg) && i + 1 < copy.size()) {
                 copy.set(i + 1, REDACTED);
+            } else if (arg.startsWith("--access-token=")) {
+                copy.set(i, "--access-token=" + REDACTED);
             }
         }
         return copy;

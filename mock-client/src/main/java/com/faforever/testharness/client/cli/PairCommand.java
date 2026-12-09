@@ -1,5 +1,6 @@
 package com.faforever.testharness.client.cli;
 
+import ch.qos.logback.classic.Level;
 import com.faforever.testharness.client.config.IceAdapterFlavour;
 import com.faforever.testharness.client.config.IceAdapterSettings;
 import com.faforever.testharness.client.config.MockClientCli;
@@ -134,6 +135,14 @@ public final class PairCommand implements Callable<Integer> {
         if (timeoutSeconds < 1 || durationSeconds < 1) {
             problems.add("--timeout-seconds and --duration-seconds must be positive");
         }
+        // The traffic stage reads the games' INFO progress lines, which no level above INFO logs.
+        // Logback reads an unrecognised level as DEBUG.
+        if (!Level.INFO.isGreaterOrEqual(Level.toLevel(game.logLevel(), Level.DEBUG))) {
+            problems.add(
+                    "--log-level must be INFO or finer for pair, which reads game traffic from the"
+                            + " games' INFO lines; got "
+                            + game.logLevel());
+        }
         if (!Files.isRegularFile(game.binaryPath())) {
             problems.add("--mock-game-binary-path is not a file: " + game.binaryPath());
         }
@@ -143,6 +152,12 @@ public final class PairCommand implements Callable<Integer> {
         MockClientCli.applyLoggingProperties(adapter);
         LoggingSetup.configure(MockClientCli.COMPONENT_NAME);
         Logger log = LoggerFactory.getLogger(PairCommand.class);
+        if (!LocalPair.trafficCapturable()) {
+            throw new ParameterException(
+                    spec.commandLine(),
+                    "this JVM does not log subprocess output at INFO, so game traffic cannot be"
+                            + " seen; set LOG_LEVEL to INFO or finer");
+        }
 
         LocalPair.Outcome outcome =
                 new LocalPair(

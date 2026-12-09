@@ -123,7 +123,7 @@ so not `134`), says what that peer's traffic looked like over the whole run, as
 `key=value` pairs whose keys are only ever added at the end:
 
 ```text
-peer traffic summary: player=2 sender=1 received=480 highestSequence=499 lost=20 lossPercent=4.0 outOfOrder=0 maxGapMs=612 stalls=1 transitAvgMs=1.3 transitMaxMs=40
+peer traffic summary: player=2 sender=1 received=480 highestSequence=499 lost=20 lossPercent=4.0 outOfOrder=0 maxGapMs=612 stalls=1 transitAvgMs=1.3 transitMaxMs=40 lastArrivalEpochMs=1765300000000
 ```
 
 | Key | Meaning |
@@ -134,6 +134,7 @@ peer traffic summary: player=2 sender=1 received=480 highestSequence=499 lost=20
 | `maxGapMs` | The longest time between two consecutive arrivals from `sender`. This is what a player feels as a stutter, and a low loss percentage can hide it. |
 | `stalls` | Gaps between consecutive arrivals of 500 ms or more. FA simulates ten ticks a second, so half a second without data is a hitch a player sees. |
 | `transitAvgMs`, `transitMaxMs` | Arrival time minus the sender's own timestamp. One-way latency when both games read the same clock, as every game of a localhost session does; across hosts it includes the clocks' offset. |
+| `lastArrivalEpochMs` | Wall-clock time of the last arrival from `sender`, `0` if none. `maxGapMs` measures a gap only when the next datagram ends it, so a caller on the same host compares this with its own end of measurement to catch a stream that stopped and never resumed. |
 
 The once-a-second progress line that `mock-client session` reads (`player 2 peer traffic
 from player 1: 480 datagrams, highest sequence 499, gaps 3`) now ends with `, out of order

@@ -177,6 +177,38 @@ final class GameTrafficSessionTest {
         assertCadenceStopped();
     }
 
+    /**
+     * The summary is taken once the receive loop has ended, so no datagram the loop records during
+     * shutdown is missing from it: the receiver's own "stopped" line comes first.
+     */
+    @Test
+    void theSummaryIsLoggedAfterTheReceiverStopped() throws Exception {
+        int lobbyPort = freePort();
+        session.bind(lobbyPort);
+        sendToLobby(lobbyPort, new GameDatagram(PEER_PLAYER_ID, 0, System.currentTimeMillis()));
+        awaitReceived(PEER_PLAYER_ID, 1);
+
+        session.close();
+
+        List<String> lines = new ArrayList<>();
+        for (ILoggingEvent event : appender.list) {
+            lines.add(event.getFormattedMessage());
+        }
+        int stopped = indexOf(lines, "game UDP receiver stopped");
+        int summary = indexOf(lines, "peer traffic summary:");
+        assertTrue(stopped >= 0 && summary >= 0, "both lines must be logged: " + lines);
+        assertTrue(stopped < summary, "the summary must follow the receiver's end: " + lines);
+    }
+
+    private static int indexOf(final List<String> lines, final String fragment) {
+        for (int i = 0; i < lines.size(); i++) {
+            if (lines.get(i) != null && lines.get(i).contains(fragment)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     @Test
     void bindFailureLeavesTheSessionInertRatherThanThrowing() throws Exception {
         try (DatagramSocket squatter = new DatagramSocket(0)) {

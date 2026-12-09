@@ -54,7 +54,7 @@ all.
 | A joiner's game crashing after the match launches, with the loss reported and the rest playing on | [`session --crash-peer`](documentation/operations/harness-runbook.md#faults-on-one-peer-of-a-session-wbs-512-521) | one per peer |
 | Two adapters and two games on one machine, no lobby: connection, traffic, and the longest gap between arrivals | [`pair`](mock-client/README.md#subcommands), with `--max-arrival-gap-ms` to fail on a stutter | no |
 | FA-like traffic: datagram size up to 512 bytes, send interval, bursts | [`--mock-game-packet-bytes`, `--mock-game-send-interval-ms`, `--mock-game-burst-size`](mock-client/README.md#field-reference), or mock-game's own flags | no |
-| The Go adapter, faf-pioneer, instead of the Java one, on every command above | [`--ice-adapter-flavour=pioneer`](mock-client/README.md#the-faf-pioneer-flavour), with `--icebreaker-api-root` | a faf-icebreaker that accepts the tokens |
+| The Go adapter, faf-pioneer, instead of the Java one, on every command above except two checks: it ignores `--ice-relay-delay-ms`, since pioneer signals through faf-icebreaker, and `session --crash-peer`'s verdict is not reliable on it yet | [`--ice-adapter-flavour=pioneer`](mock-client/README.md#the-faf-pioneer-flavour), with `--icebreaker-api-root` | a faf-icebreaker that accepts the tokens |
 | Token-file login, refresh or pre-signed access | [`run --oauth-refresh-token-file`, `--oauth-access-token-file`](documentation/operations/harness-runbook.md#3-credentials) | yes |
 
 To localise a failure rather than choose a capability, use

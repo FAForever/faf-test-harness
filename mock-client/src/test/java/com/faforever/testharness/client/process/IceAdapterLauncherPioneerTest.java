@@ -14,6 +14,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /** The command line {@link IceAdapterLauncher} builds for faf-pioneer. */
@@ -64,6 +66,15 @@ final class IceAdapterLauncherPioneerTest {
     }
 
     @Test
+    void theLaunchLineRedactsTheTokenInTheEqualsForm() {
+        List<String> redacted =
+                IceAdapterLauncher.redacted(List.of("x", "--access-token=secret", "--y"));
+
+        assertEquals(
+                List.of("x", "--access-token=" + IceAdapterLauncher.REDACTED, "--y"), redacted);
+    }
+
+    @Test
     void theLaunchLineRedactsTheToken() {
         List<String> redacted =
                 IceAdapterLauncher.redacted(List.of("x", "--access-token", "secret", "--y"));
@@ -72,6 +83,10 @@ final class IceAdapterLauncherPioneerTest {
     }
 
     @Test
+    @EnabledOnOs(
+            value = {OS.LINUX, OS.MAC},
+            disabledReason =
+                    "POSIX-only: spawns a shell script or POSIX utility (CONTRIBUTING.md § 3)")
     void theTokenFileIsReadAndTheLaunchLineDoesNotShowIt() throws Exception {
         Path tokenFile = tempDir.resolve("token.txt");
         Files.writeString(tokenFile, "file-token\n");
@@ -102,6 +117,10 @@ final class IceAdapterLauncherPioneerTest {
     }
 
     @Test
+    @EnabledOnOs(
+            value = {OS.LINUX, OS.MAC},
+            disabledReason =
+                    "POSIX-only: spawns a shell script or POSIX utility (CONTRIBUTING.md § 3)")
     void aLobbySessionsTokenIsUsedWhenNoFileIsSet() throws Exception {
         IceAdapterLauncher launcher = new IceAdapterLauncher(pioneer(Optional.empty(), List.of()));
         launcher.useAccessToken(() -> Optional.of("lobby-token"));

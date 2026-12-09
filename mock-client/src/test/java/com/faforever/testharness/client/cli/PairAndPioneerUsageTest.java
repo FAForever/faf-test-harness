@@ -67,6 +67,15 @@ final class PairAndPioneerUsageTest {
         assertTrue(err.contains("two different ids"), err);
     }
 
+    /** Above INFO the games' traffic lines are not logged, so a healthy pair could never pass. */
+    @Test
+    void pairRefusesALogLevelThatHidesTheTraffic() {
+        int exit = execute("--log-level=WARN", "pair");
+
+        assertEquals(ExitCodes.USAGE, exit);
+        assertTrue(err.contains("--log-level must be INFO or finer"), err);
+    }
+
     @Test
     void anUnknownFlavourIsAUsageError() {
         int exit = execute("--ice-adapter-flavour=rust", "ice-smoke");

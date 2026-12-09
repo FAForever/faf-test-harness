@@ -123,7 +123,9 @@ report each other connected and both games receive each other's traffic, then le
 traffic run `--duration-seconds` (default 20) longer, stops the games, and logs each
 game's `peer traffic summary` line (mock-game's README says what its keys mean). With
 `--max-arrival-gap-ms=<ms>` it fails (`pair: FAIL stutter: ...`, exit `70`) when either
-game went longer than that without data from the other, which is how a stutter shows.
+game went longer than that without data from the other, which is how a stutter shows,
+including a direction that went silent before the end of the run and never resumed (its
+silence is measured up to the end of `--duration-seconds`, not through the teardown).
 Any other failure is `pair: FAIL <stage>: <detail>` with stage `launch`, `lobby`,
 `connected` or `traffic`, also exit `70`. `--player-ids` (default `1,2`) are the two
 players, host first, and `--timeout-seconds` (default 90) bounds the connection and the

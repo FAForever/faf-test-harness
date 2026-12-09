@@ -622,7 +622,11 @@ public final class PioneerAdapterConnection extends IceAdapterConnection {
     @Override
     public void close() {
         closeRequested.set(true);
-        closeQuietly(server);
+        // Under bind()'s monitor: a bind that passed its close check before the flag was set has
+        // published its listener by the time this reads it, and a later one sees the flag.
+        synchronized (this) {
+            closeQuietly(server);
+        }
         Socket current = socket;
         if (current == null) {
             if (!started.get()) {
@@ -668,6 +672,16 @@ public final class PioneerAdapterConnection extends IceAdapterConnection {
         } catch (Exception e) {
             LOG.debug("error closing {}: {}", closeable, e.getMessage());
         }
+    }
+
+    /**
+     * Whether the GPGNet server's listener is bound and open.
+     *
+     * @return {@code true} while it listens
+     */
+    boolean listening() {
+        ServerSocket current = server;
+        return current != null && !current.isClosed();
     }
 
     /**

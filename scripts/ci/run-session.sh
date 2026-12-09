@@ -94,9 +94,11 @@ case "${ICE_ADAPTER_FLAVOUR:-java}" in
             echo "::error::PIONEER_BINARY is $PIONEER_BINARY, which is not an executable file"
             exit 2
         fi
+        # Absolute, as the token directory above, because the session runs from the work directory.
+        pioneer_binary=$(CDPATH='' cd -- "$(dirname -- "$PIONEER_BINARY")" && pwd)/$(basename -- "$PIONEER_BINARY")
         adapter=(
             --ice-adapter-flavour=pioneer
-            --ice-adapter-binary-path="$PIONEER_BINARY"
+            --ice-adapter-binary-path="$pioneer_binary"
             --icebreaker-api-root="$ICEBREAKER_API_ROOT"
         )
         ;;

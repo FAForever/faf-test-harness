@@ -311,12 +311,12 @@ public final class GameTrafficSession implements AutoCloseable {
     /**
      * Stops the cadence and closes the lobby socket, which ends the receive loop.
      *
-     * <p>Run by the game's shutdown sequence, on every exit path. Logs one final progress line per
-     * sender, closes the socket, then waits briefly for the receive loop to unwind so the
-     * receiver's own totals line lands before this returns rather than on a daemon thread at some
-     * arbitrary point afterwards. That matters beyond tidiness: the bootstrap stops the logging
-     * context immediately after teardown, and a Gradle test worker treats output written after its
-     * class finished as a fault of its own.
+     * <p>Run by the game's shutdown sequence, on every exit path. Closes the socket, waits briefly
+     * for the receive loop to unwind, then logs one final progress line and one summary per sender,
+     * so they read counters that no longer change, and the receiver's own totals line lands before
+     * this returns rather than on a daemon thread at some arbitrary point afterwards. That matters
+     * beyond tidiness: the bootstrap stops the logging context immediately after teardown, and a
+     * Gradle test worker treats output written after its class finished as a fault of its own.
      *
      * <p>The wait is bounded and cannot deadlock: the receive thread touches nothing guarded by
      * this session's monitor, and the socket it is blocked on has already been closed. A receiver
@@ -337,33 +337,37 @@ public final class GameTrafficSession implements AutoCloseable {
             progress.stop();
         }
         if (socket != null) {
+            // The socket closes first and the receive loop is waited out, so the final lines
+            // read counters no datagram can change any more.
+            socket.close();
+            if (!awaitReceiverStopped()) {
+                LOG.warn(
+                        "receive loop still running {} ms after its socket closed; the summary"
+                                + " below may miss its last datagrams",
+                        RECEIVER_STOP_TIMEOUT.toMillis());
+            }
             logProgress(true);
             logSummary();
-            socket.close();
-            awaitReceiverStopped();
         }
     }
 
     /**
      * Waits, briefly, for the receive loop to notice the closed socket and log its totals. Returns
      * at once if the receiver never started, and gives up rather than hanging teardown.
+     *
+     * @return {@code true} if the loop has ended or never started
      */
-    private void awaitReceiverStopped() {
+    private boolean awaitReceiverStopped() {
         Thread thread = receiver == null ? null : receiver.receiveThread();
         if (thread == null) {
-            return;
+            return true;
         }
         try {
             thread.join(RECEIVER_STOP_TIMEOUT.toMillis());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return;
         }
-        if (thread.isAlive()) {
-            LOG.warn(
-                    "receive loop still running {} ms after its socket closed",
-                    RECEIVER_STOP_TIMEOUT.toMillis());
-        }
+        return !thread.isAlive();
     }
 
     /**
@@ -418,6 +422,7 @@ public final class GameTrafficSession implements AutoCloseable {
      * <pre>{@code
      * peer traffic summary: player=2 sender=1 received=480 highestSequence=499 lost=20
      * lossPercent=4.0 outOfOrder=0 maxGapMs=612 stalls=1 transitAvgMs=1.3 transitMaxMs=40
+     * lastArrivalEpochMs=1765300000000
      * }</pre>
      *
      * <p>{@code maxGapMs} is the longest time between two consecutive arrivals from that sender,
@@ -425,7 +430,10 @@ public final class GameTrafficSession implements AutoCloseable {
      * Those are what a player feels as a stutter, which a loss percentage hides. The transit
      * figures subtract the sender's wall-clock timestamp from the arrival time, so they are one-way
      * latencies only when both games read the same clock, as every game of a localhost session
-     * does; across hosts they include the clock offset.
+     * does; across hosts they include the clock offset. {@code lastArrivalEpochMs} is the
+     * wall-clock time of the last arrival: {@code maxGapMs} only measures a gap once the next
+     * datagram ends it, so a caller on the same host compares this with its own cutoff to see a
+     * stream that stopped and never resumed.
      *
      * @param playerId this game's player id
      * @param senderId the player whose datagrams were counted
@@ -438,7 +446,7 @@ public final class GameTrafficSession implements AutoCloseable {
                 Locale.ROOT,
                 "peer traffic summary: player=%d sender=%d received=%d highestSequence=%d lost=%d"
                         + " lossPercent=%.1f outOfOrder=%d maxGapMs=%d stalls=%d transitAvgMs=%.1f"
-                        + " transitMaxMs=%d",
+                        + " transitMaxMs=%d lastArrivalEpochMs=%d",
                 playerId,
                 senderId,
                 stats.received(),
@@ -449,7 +457,8 @@ public final class GameTrafficSession implements AutoCloseable {
                 stats.maxArrivalGap().toMillis(),
                 stats.stalls(),
                 stats.transitAvgMillis(),
-                stats.transitMaxMillis());
+                stats.transitMaxMillis(),
+                stats.lastArrivalEpochMillis());
     }
 
     /**
