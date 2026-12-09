@@ -1,6 +1,8 @@
 package com.faforever.testharness.client.config;
 
+import java.net.URI;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -35,6 +37,12 @@ import java.util.OptionalInt;
  * @param playerLogin player login passed as {@code --login}
  * @param logLevel log level handed to the adapter child through {@code LOG_LEVEL}
  * @param logFile optional JSONL log file for the harness's own records
+ * @param flavour which adapter {@code binaryPath} is, and so which command line it takes
+ * @param icebreakerApiRoot the faf-icebreaker API root a pioneer adapter signals through ({@code
+ *     --api-root}); empty for the Java adapter
+ * @param accessTokenFile file holding the access token a pioneer adapter is launched with ({@code
+ *     --access-token}), when the caller has no token of its own to hand it
+ * @param extraArgs further arguments appended to the adapter's command line
  */
 public record IceAdapterSettings(
         Path binaryPath,
@@ -45,7 +53,52 @@ public record IceAdapterSettings(
         OptionalInt playerIdOverride,
         String playerLogin,
         String logLevel,
-        Optional<Path> logFile) {
+        Optional<Path> logFile,
+        IceAdapterFlavour flavour,
+        Optional<URI> icebreakerApiRoot,
+        Optional<Path> accessTokenFile,
+        List<String> extraArgs) {
+
+    /**
+     * Settings for the Java adapter, with no extra arguments: the constructor every caller used
+     * before the adapter flavour existed.
+     *
+     * @param binaryPath see the record
+     * @param rpcPort see the record
+     * @param gpgNetPort see the record
+     * @param lobbyPort see the record
+     * @param gameId see the record
+     * @param playerIdOverride see the record
+     * @param playerLogin see the record
+     * @param logLevel see the record
+     * @param logFile see the record
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public IceAdapterSettings(
+            final Path binaryPath,
+            final int rpcPort,
+            final int gpgNetPort,
+            final int lobbyPort,
+            final int gameId,
+            final OptionalInt playerIdOverride,
+            final String playerLogin,
+            final String logLevel,
+            final Optional<Path> logFile) {
+        this(
+                binaryPath,
+                rpcPort,
+                gpgNetPort,
+                lobbyPort,
+                gameId,
+                playerIdOverride,
+                playerLogin,
+                logLevel,
+                logFile,
+                IceAdapterFlavour.JAVA,
+                Optional.empty(),
+                Optional.empty(),
+                List.of());
+    }
 
     /**
      * Rejects only values the full-session path rejects too, so narrowing a {@link
@@ -67,6 +120,10 @@ public record IceAdapterSettings(
         Objects.requireNonNull(binaryPath, "binaryPath");
         Objects.requireNonNull(playerIdOverride, "playerIdOverride");
         Objects.requireNonNull(logFile, "logFile");
+        Objects.requireNonNull(flavour, "flavour");
+        Objects.requireNonNull(icebreakerApiRoot, "icebreakerApiRoot");
+        Objects.requireNonNull(accessTokenFile, "accessTokenFile");
+        extraArgs = List.copyOf(extraArgs);
         if (playerLogin == null || playerLogin.isBlank()) {
             throw new IllegalArgumentException(
                     "playerLogin must not be blank: it is passed to faf-ice-adapter as --login.");
@@ -91,6 +148,10 @@ public record IceAdapterSettings(
                 config.playerIdOverride(),
                 config.playerLogin(),
                 config.logLevel(),
-                config.logFile());
+                config.logFile(),
+                config.iceAdapterFlavour(),
+                config.icebreakerApiRoot(),
+                config.iceAdapterAccessTokenFile(),
+                config.iceAdapterExtraArgs());
     }
 }

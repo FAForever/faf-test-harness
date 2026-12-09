@@ -61,6 +61,12 @@ public final class GameUdpSender {
     /** Drives one {@link #sendRound()} per tick at the configured cadence. */
     private final GameTicker ticker;
 
+    /** Drives one {@link #sendBurst()} per burst interval; {@code null} when bursts are off. */
+    private final GameTicker burstTicker;
+
+    /** The shape of the traffic: interval, datagram size and bursts. */
+    private final TrafficProfile profile;
+
     /** Registered peer destinations by player id; each carries its own monotonic sequence. */
     private final Map<Integer, Peer> peers = new ConcurrentHashMap<>();
 
@@ -108,14 +114,38 @@ public final class GameUdpSender {
             final DatagramSocket socket,
             final Duration cadence,
             final int dropPercent) {
+        this(senderPlayerId, socket, TrafficProfile.steady(cadence), dropPercent);
+    }
+
+    /**
+     * Creates a sender over an already-bound socket that sends the traffic {@code profile}
+     * describes, suppressing {@code dropPercent} of its outbound datagrams.
+     *
+     * @param senderPlayerId this game's FAF player id, stamped into each datagram
+     * @param socket the UDP socket to send from, bound by the caller on the lobby port and shared
+     *     with the receiver; must not be {@code null}
+     * @param profile the interval, datagram size and bursts to send; must not be {@code null}
+     * @param dropPercent percentage of datagrams to suppress, {@code 0}–{@code 100}
+     * @throws IllegalArgumentException if {@code dropPercent} is outside {@code 0}–{@code 100}
+     */
+    public GameUdpSender(
+            final int senderPlayerId,
+            final DatagramSocket socket,
+            final TrafficProfile profile,
+            final int dropPercent) {
         if (dropPercent < 0 || dropPercent > PERCENT) {
             throw new IllegalArgumentException(
                     "dropPercent must be between 0 and 100: " + dropPercent);
         }
         this.senderPlayerId = senderPlayerId;
         this.socket = Objects.requireNonNull(socket, "socket");
+        this.profile = Objects.requireNonNull(profile, "profile");
         this.dropPercent = dropPercent;
-        this.ticker = GameTicker.realTime(cadence, this::sendRound);
+        this.ticker = GameTicker.realTime(profile.interval(), this::sendRound);
+        this.burstTicker =
+                profile.bursts()
+                        ? GameTicker.realTime(profile.burstInterval(), this::sendBurst)
+                        : null;
     }
 
     /**
@@ -146,6 +176,9 @@ public final class GameUdpSender {
      */
     public void start() {
         ticker.start();
+        if (burstTicker != null) {
+            burstTicker.start();
+        }
     }
 
     /**
@@ -156,6 +189,9 @@ public final class GameUdpSender {
      */
     public void stop() {
         ticker.stop();
+        if (burstTicker != null) {
+            burstTicker.stop();
+        }
     }
 
     /**
@@ -174,8 +210,12 @@ public final class GameUdpSender {
      * With a drop percentage configured (WBS-5.1), that fraction of datagrams is suppressed here
      * instead of sent — after the sequence has been stamped, so the loss shows up as a gap at the
      * receiver. Package-private so tests can drive a deterministic round without the timer.
+     *
+     * <p>Synchronized because the burst timer sends from a thread of its own: without it two
+     * threads could stamp consecutive sequence numbers and send them in the opposite order, and the
+     * receiver would count a reordering the network never made.
      */
-    void sendRound() {
+    synchronized void sendRound() {
         for (Map.Entry<Integer, Peer> entry : peers.entrySet()) {
             Peer peer = entry.getValue();
             GameDatagram datagram =
@@ -193,7 +233,7 @@ public final class GameUdpSender {
                         datagram.sequence(), entry.getKey(), peer.address(), dropPercent);
                 continue;
             }
-            byte[] payload = datagram.toBytes();
+            byte[] payload = datagram.toBytes(profile.packetBytes());
             try {
                 socket.send(new DatagramPacket(payload, payload.length, peer.address()));
             } catch (IOException e) {
@@ -203,6 +243,18 @@ public final class GameUdpSender {
                         peer.address(),
                         e.getMessage());
             }
+        }
+    }
+
+    /**
+     * Sends {@link TrafficProfile#burstSize()} rounds back to back: the moment a busy game sends
+     * several packets at once. Each datagram takes the next sequence number, so a burst the adapter
+     * loses or delays shows up at the receiver exactly as other traffic does. Package-private so
+     * tests can drive one without the timer.
+     */
+    synchronized void sendBurst() {
+        for (int i = 0; i < profile.burstSize(); i++) {
+            sendRound();
         }
     }
 

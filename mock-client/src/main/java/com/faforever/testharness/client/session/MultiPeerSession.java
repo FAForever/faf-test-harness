@@ -1910,7 +1910,17 @@ public final class MultiPeerSession implements AutoCloseable {
                 queue,
                 faults.iceRelayDelayMs(),
                 faults.dropPercent(),
-                faults.crashAfterSeconds());
+                faults.crashAfterSeconds(),
+                base.iceAdapterFlavour(),
+                base.icebreakerApiRoot(),
+                // One file would hand every peer the same account's token; each peer's adapter
+                // takes the lobby token that peer logged in with instead.
+                Optional.empty(),
+                base.iceAdapterExtraArgs(),
+                base.mockGameSendIntervalMs(),
+                base.mockGamePacketBytes(),
+                base.mockGameBurstSize(),
+                base.mockGameBurstIntervalMs());
     }
 
     /**

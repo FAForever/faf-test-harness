@@ -1,6 +1,7 @@
 package com.faforever.testharness.client.session;
 
 import com.faforever.testharness.client.config.MockClientConfig;
+import com.faforever.testharness.client.ice.AdapterConnections;
 import com.faforever.testharness.client.ice.IceAdapterConnection;
 import com.faforever.testharness.client.lobby.GameConfig;
 import com.faforever.testharness.client.lobby.LobbyConnection;
@@ -129,7 +130,7 @@ public final class SessionPeer {
             lobby.registerHandler("game_join_failed", frame -> joinRefusal.set(frame.toString()));
             lobby.registerHandler("ConnectToPeer", this::recordOffer);
             lobby.registerHandler("game_info", this::recordGameInfo);
-            IceAdapterConnection adapter = new IceAdapterConnection(config.iceAdapterRpcPort());
+            IceAdapterConnection adapter = AdapterConnections.forConfig(config);
             adapter.registerNotification("onConnected", this::recordVerdict);
             this.teardown = new SessionTeardown(lobby, signalled);
             this.lifecycle =

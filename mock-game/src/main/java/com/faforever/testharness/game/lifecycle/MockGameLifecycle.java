@@ -335,7 +335,9 @@ public final class MockGameLifecycle {
         // Assigned here rather than at the field, which would read a still-null config. Registered
         // with the shutdown sequence immediately: that sequence is the only thing that stops the
         // cadence and closes the socket, on every exit path including a SIGTERM before CreateLobby.
-        this.traffic = new GameTrafficSession(config.playerId(), config.udpDropPercent());
+        this.traffic =
+                new GameTrafficSession(
+                        config.playerId(), config.udpDropPercent(), config.trafficProfile());
         this.shutdown.registerTrafficSession(traffic);
 
         setupStateMachine();

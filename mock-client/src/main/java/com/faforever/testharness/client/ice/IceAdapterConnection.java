@@ -564,6 +564,43 @@ public class IceAdapterConnection {
     }
 
     /**
+     * Gets ready for the adapter about to be launched, before it starts. The Java adapter needs
+     * nothing: it listens and this class dials it. An adapter that dials the client instead, as
+     * faf-pioneer does, needs the client listening first ({@link PioneerAdapterConnection}).
+     *
+     * @param localPlayerId the player the adapter is launched for
+     * @param localLogin that player's login
+     * @throws IOException if the client side cannot be made ready, e.g. its port is taken
+     */
+    public void prepareForLaunch(final int localPlayerId, final String localLogin)
+            throws IOException {
+        // The Java adapter needs nothing before it starts.
+    }
+
+    /**
+     * Receives one line of the adapter process's output. The Java adapter reports everything over
+     * JSON-RPC, so its output is only logged; an adapter that reports through its log, as
+     * faf-pioneer does, reads its events from here ({@link PioneerAdapterConnection}). Called on
+     * the process's output reader threads, so it must not block.
+     *
+     * @param line one raw line of the adapter's stdout or stderr
+     */
+    public void acceptAdapterOutput(final String line) {
+        // The Java adapter's output carries nothing this connection reads.
+    }
+
+    /**
+     * Whether ICE candidates for this adapter travel through the lobby's {@code ice_msg}, so the
+     * client has to relay them ({@link IceSignalRelay}). True for the Java adapter; faf-pioneer
+     * signals through faf-icebreaker on its own.
+     *
+     * @return {@code true} if the client relays this adapter's ICE messages
+     */
+    public boolean relaysIceThroughLobby() {
+        return true;
+    }
+
+    /**
      * Issue a JSON-RPC request and await its response. Assigns a fresh id, sends {@code {jsonrpc,
      * method, params, id}}, and returns a future that completes with the response {@code result}
      * (possibly a JSON null), or completes exceptionally with {@link IceRpcException} (error

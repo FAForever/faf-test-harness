@@ -1,9 +1,11 @@
 package com.faforever.testharness.client.cli;
 
+import com.faforever.testharness.client.config.IceAdapterFlavour;
 import com.faforever.testharness.client.config.IceAdapterSettings;
 import com.faforever.testharness.client.config.MockClientCli;
 import com.faforever.testharness.client.config.VersionProvider;
 import com.faforever.testharness.client.ice.IceAdapterConnection;
+import com.faforever.testharness.client.ice.PioneerAdapterConnection;
 import com.faforever.testharness.client.process.IceAdapterLaunchException;
 import com.faforever.testharness.client.process.IceAdapterLauncher;
 import com.faforever.testharness.shared.logging.LoggingSetup;
@@ -14,6 +16,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine.Command;
@@ -130,38 +133,42 @@ public final class LaunchIceCommand implements Callable<Integer> {
         LoggingSetup.configure(MockClientCli.COMPONENT_NAME);
         Logger log = LoggerFactory.getLogger(LaunchIceCommand.class);
 
-        SubprocessManager adapter;
-        try {
-            adapter = new IceAdapterLauncher(settings).start();
-        } catch (IceAdapterLaunchException e) {
-            // Single-line, log-ready message — no stack trace (WBS-3.1.2.2 acceptance criteria).
-            log.error(e.getMessage());
-            return ExitCodes.RUNTIME;
-        }
+        boolean pioneer = settings.flavour() == IceAdapterFlavour.PIONEER;
+        IceAdapterLauncher launcher = new IceAdapterLauncher(settings);
 
         // Bounded by the run window: attaching cannot sensibly take longer than the adapter is
         // being asked to live for, and a 20 s ceiling keeps a long run from waiting indefinitely.
         Duration connectWindow =
                 Duration.ofSeconds(Math.min(durationSeconds, MAX_RPC_CONNECT_WINDOW.toSeconds()));
-        int connectAttempts =
-                (int) Math.max(1, connectWindow.toMillis() / RPC_RETRY_DELAY.toMillis());
         // Must sit above the retry budget, not below it, or raising the budget is inert.
         Duration connectBound = connectWindow.plus(RPC_CONNECT_GRACE);
-
-        IceAdapterConnection rpc =
-                new IceAdapterConnection(
-                        settings.rpcPort(), connectAttempts, RPC_RETRY_DELAY, RPC_CALL_TIMEOUT);
+        IceAdapterConnection rpc = newPeer(settings, connectWindow);
         // Registered before the socket opens: the adapter sends both of these to its peer during
         // the very handshake this command exists to enable, and an unregistered notification is
         // logged at WARN once per name — so a *successful* run would emit two warnings.
         // onConnectionStateChanged is the in-process proof that the pair composed, so it is worth
         // more than a no-op.
+        AtomicBoolean gameLeft = new AtomicBoolean();
         rpc.registerNotification(
                 "onConnectionStateChanged",
-                node -> log.info("ICE adapter reports connection state: {}", node));
+                node -> {
+                    log.info("ICE adapter reports connection state: {}", node);
+                    if ("Disconnected".equals(node.path("params").path(0).asText())) {
+                        gameLeft.set(true);
+                    }
+                });
         rpc.registerNotification(
                 "onGpgNetMessageReceived",
                 node -> log.debug("ICE adapter relayed a GPGNet message: {}", node));
+        SubprocessManager adapter;
+        try {
+            adapter = launcher.start(launcher.configIdentity(), rpc);
+        } catch (IceAdapterLaunchException e) {
+            rpc.close();
+            // Single-line, log-ready message — no stack trace (WBS-3.1.2.2 acceptance criteria).
+            log.error(e.getMessage());
+            return ExitCodes.RUNTIME;
+        }
         try {
             // The adapter is not usable by a game until this exists (see the class javadoc), so a
             // failure to establish it is a failed run rather than a warning: the command would
@@ -169,7 +176,10 @@ public final class LaunchIceCommand implements Callable<Integer> {
             // connects to it.
             rpc.connect().get(connectBound.toMillis(), TimeUnit.MILLISECONDS);
             log.info(
-                    "JSON-RPC peer attached on port {}; the adapter can now serve a game",
+                    pioneer
+                            ? "faf-pioneer connected to the client's GPGNet server on port {};"
+                                    + " the adapter can now serve a game"
+                            : "JSON-RPC peer attached on port {}; the adapter can now serve a game",
                     settings.rpcPort());
         } catch (TimeoutException | ExecutionException e) {
             rpc.close();
@@ -205,10 +215,22 @@ public final class LaunchIceCommand implements Callable<Integer> {
 
         try {
             int earlyCode = adapter.onExit().get(durationSeconds, TimeUnit.SECONDS);
-            // The peer goes first, as on every other path here; terminate() then waits for the
-            // exited adapter's last lines, as above (#495).
-            rpc.close();
+            // The adapter has exited, so here it goes first: terminate() sends no signal and waits
+            // for its last lines, as above (#495), and the peer's close then finishes delivering
+            // the notifications they produced. faf-pioneer's game.disconnected is often among
+            // them, and gameLeft is read only after it arrived.
             adapter.terminate();
+            rpc.close();
+            if (pioneer && gameLeft.get()) {
+                // faf-pioneer serves one game and shuts down once that game's connection is gone
+                // (its docs/observability.md, game.disconnected), so this is the run going as
+                // designed, not the adapter failing.
+                log.info(
+                        "faf-pioneer exited (code {}) after the game it served disconnected,"
+                                + " as it is designed to",
+                        earlyCode);
+                return ExitCodes.OK;
+            }
             log.error(
                     "ICE adapter exited on its own before the {}s run window; exit code {}",
                     durationSeconds,
@@ -241,5 +263,25 @@ public final class LaunchIceCommand implements Callable<Integer> {
             log.warn("ICE adapter did not exit after terminate()");
         }
         return ExitCodes.OK;
+    }
+
+    /**
+     * The peer this command attaches: a JSON-RPC client for the Java adapter, retrying across
+     * {@code connectWindow}; for pioneer the client's GPGNet server, which pioneer dials, and which
+     * answers the game's {@code GameState Idle} with {@code CreateLobby} as the client does.
+     *
+     * @param settings the adapter settings
+     * @param connectWindow how long the adapter may take to be reachable
+     * @return the peer, not yet connected
+     */
+    private static IceAdapterConnection newPeer(
+            final IceAdapterSettings settings, final Duration connectWindow) {
+        if (settings.flavour() == IceAdapterFlavour.PIONEER) {
+            return new PioneerAdapterConnection(settings.rpcPort(), connectWindow);
+        }
+        int connectAttempts =
+                (int) Math.max(1, connectWindow.toMillis() / RPC_RETRY_DELAY.toMillis());
+        return new IceAdapterConnection(
+                settings.rpcPort(), connectAttempts, RPC_RETRY_DELAY, RPC_CALL_TIMEOUT);
     }
 }

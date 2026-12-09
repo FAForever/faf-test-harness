@@ -47,6 +47,13 @@ import java.util.OptionalInt;
  * @param gameOptions game options a host forwards as {@code --game-option}; may be empty
  * @param logLevel log level handed to the mock-game child through {@code LOG_LEVEL}
  * @param logFile optional JSONL log file for the harness's own records
+ * @param sendIntervalMs milliseconds between peer-traffic rounds, emitted as {@code
+ *     --send-interval-ms} only when it differs from mock-game's default
+ * @param packetBytes peer datagram size, emitted as {@code --packet-bytes} only when it differs
+ *     from mock-game's default
+ * @param burstSize datagrams per peer per burst, emitted with {@code burstIntervalMs} as {@code
+ *     --burst-size} and {@code --burst-interval-ms} only when positive
+ * @param burstIntervalMs milliseconds between bursts
  */
 public record MockGameSettings(
         Path binaryPath,
@@ -60,7 +67,61 @@ public record MockGameSettings(
         int mockGameCrashAfterSeconds,
         Map<String, String> gameOptions,
         String logLevel,
-        Optional<Path> logFile) {
+        Optional<Path> logFile,
+        int sendIntervalMs,
+        int packetBytes,
+        int burstSize,
+        int burstIntervalMs) {
+
+    /**
+     * Settings with mock-game's default traffic: the constructor every caller used before the
+     * traffic options existed.
+     *
+     * @param binaryPath see the record
+     * @param gpgNetPort see the record
+     * @param lobbyPort see the record
+     * @param gameUid see the record
+     * @param playerIdOverride see the record
+     * @param playerLogin see the record
+     * @param launchDelaySeconds see the record
+     * @param mockGameUdpDropPercent see the record
+     * @param mockGameCrashAfterSeconds see the record
+     * @param gameOptions see the record
+     * @param logLevel see the record
+     * @param logFile see the record
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public MockGameSettings(
+            final Path binaryPath,
+            final int gpgNetPort,
+            final int lobbyPort,
+            final int gameUid,
+            final OptionalInt playerIdOverride,
+            final String playerLogin,
+            final int launchDelaySeconds,
+            final int mockGameUdpDropPercent,
+            final int mockGameCrashAfterSeconds,
+            final Map<String, String> gameOptions,
+            final String logLevel,
+            final Optional<Path> logFile) {
+        this(
+                binaryPath,
+                gpgNetPort,
+                lobbyPort,
+                gameUid,
+                playerIdOverride,
+                playerLogin,
+                launchDelaySeconds,
+                mockGameUdpDropPercent,
+                mockGameCrashAfterSeconds,
+                gameOptions,
+                logLevel,
+                logFile,
+                MockClientConfig.DEFAULT_MOCK_GAME_SEND_INTERVAL_MS,
+                MockClientConfig.DEFAULT_MOCK_GAME_PACKET_BYTES,
+                0,
+                MockClientConfig.DEFAULT_MOCK_GAME_BURST_INTERVAL_MS);
+    }
 
     /**
      * Rejects only what {@code mock-game} could not be launched with at all. Ranges and
@@ -111,6 +172,10 @@ public record MockGameSettings(
                 config.mockGameCrashAfterSeconds(),
                 config.hostConfig().map(GameHostConfig::gameOptions).orElseGet(Map::of),
                 config.logLevel(),
-                config.logFile());
+                config.logFile(),
+                config.mockGameSendIntervalMs(),
+                config.mockGamePacketBytes(),
+                config.mockGameBurstSize(),
+                config.mockGameBurstIntervalMs());
     }
 }

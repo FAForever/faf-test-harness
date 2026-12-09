@@ -30,6 +30,12 @@ on:
         description: "Delay run: ms each client holds a relayed ICE candidate (runbook section 10)"
         type: number
         default: 600
+      # The advisory pioneer session's adapter: a FAForever/faf-pioneer commit, built from source.
+      # Empty skips that session.
+      pioneer-commit:
+        description: "Pioneer run: faf-pioneer commit to build (empty skips the pioneer session)"
+        type: string
+        default: 251eff9ade49e388551fc3224a5be8e095f5b4e3
 
 permissions:
   contents: read
@@ -180,6 +186,10 @@ jobs:
       # mock-client reads every variable with that prefix as an option, which would delay every
       # session in the job.
       ICE_RELAY_DELAY_MS: ${{ inputs.ice-relay-delay-ms }}
+      # The test environment's faf-icebreaker, where downlords-faf-client's pioneer branch points
+      # faf-pioneer: the API's base URL (https://api.faforever.xyz in its application-test.yml) plus
+      # /ice.
+      ICEBREAKER_API_ROOT: https://api.faforever.xyz/ice
 
     steps:
       # First, so a run without its secrets fails in seconds rather than after a build, and names
@@ -629,6 +639,81 @@ jobs:
           echo "::error::crashed-games run: $reason${auth:+; the lobby said: $auth}"
           exit 1
 
+      # An advisory session on faf-pioneer, the Go adapter, through the same lobby and accounts, with
+      # signalling through the test environment's faf-icebreaker (mock-client/README.md, "The
+      # faf-pioneer flavour"). Last, so it cannot disturb the Java sessions' verdicts, and every
+      # step continues on error: its outcome is reported in the summary, never as the job's.
+      - name: Check out faf-pioneer
+        id: pioneer-source
+        if: ${{ !cancelled() && inputs.pioneer-commit != '' && steps.session.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          repository: FAForever/faf-pioneer
+          ref: ${{ inputs.pioneer-commit }}
+          path: faf-pioneer
+          persist-credentials: false
+
+      - name: Set up Go for faf-pioneer
+        id: pioneer-go
+        if: ${{ !cancelled() && steps.pioneer-source.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/setup-go@v6
+        timeout-minutes: 5
+        with:
+          go-version-file: faf-pioneer/go.mod
+          cache: false
+
+      - name: Build faf-pioneer
+        id: pioneer-build
+        if: ${{ !cancelled() && steps.pioneer-go.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: faf-pioneer
+        run: |
+          go build -o "$RUNNER_TEMP/faf-pioneer" ./cmd/faf-adapter
+          echo "PIONEER_BINARY=$RUNNER_TEMP/faf-pioneer" >> "$GITHUB_ENV"
+
+      - name: Run a pioneer session through the live lobby (advisory)
+        id: pioneer-session
+        if: ${{ !cancelled() && steps.pioneer-build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          ICE_ADAPTER_FLAVOUR: pioneer
+          # Through the environment, never spliced into the script.
+          PIONEER_COMMIT: ${{ inputs.pioneer-commit }}
+        run: |
+          dir="$GITHUB_WORKSPACE/session-pioneer"
+          code=0
+          scripts/ci/run-session.sh "$dir" || code=$?
+          verdict=$(grep -oE 'session: (PASS|FAIL)[^"]*' "$dir/logs/mockclient.jsonl" 2>/dev/null | head -1)
+          {
+            echo "### faf-pioneer \`${PIONEER_COMMIT:0:8}\` (advisory)"
+            echo
+            echo '```text'
+            echo "${verdict:-no verdict line; the session exited $code}"
+            grep -ohE 'peer traffic summary: [^"]*' "$dir"/logs/mockgame-*.jsonl 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -ne 0 ]; then
+            echo "::warning title=Pioneer session::${verdict:-the session exited $code}"
+          fi
+          exit "$code"
+
+      # Advisory too: a failed upload must not fail the job.
+      - name: Upload the pioneer session's logs
+        if: ${{ !cancelled() && steps.pioneer-session.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        timeout-minutes: 5
+        with:
+          name: session-pioneer-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: session-pioneer/logs/
+          retention-days: 14
+          if-no-files-found: warn
+
       # After the last session, on every path including a step timeout. The session rewrites
       # nothing on this channel, so each file still holds the token it was given: a bearer token
       # good until the expiry the first step printed, and a live credential for as long as that
@@ -650,7 +735,7 @@ jobs:
         if: always()
         timeout-minutes: 1
         run: |
-          if survivors=$(pgrep -af -- '-jar [^ ]*(faf-ice-adapter\.jar|mock-(game|client)-[^ ]*-all\.jar)'); then
+          if survivors=$(pgrep -af -- "-jar [^ ]*(faf-ice-adapter\\.jar|mock-(game|client)-[^ ]*-all\\.jar)|$RUNNER_TEMP/faf-pioneer"); then
             echo "::error::these outlived every session's teardown:"
             printf '%s\n' "$survivors"
             exit 1

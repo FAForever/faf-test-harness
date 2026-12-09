@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.SocketAddress;
+import java.time.Duration;
+import java.util.BitSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -41,6 +43,12 @@ import org.slf4j.LoggerFactory;
  */
 public final class GameUdpReceiver {
 
+    /**
+     * An arrival gap at least this long counts as a stall. Forged Alliance's simulation runs at ten
+     * ticks a second, and half a second without data from a peer is a hitch a player sees.
+     */
+    public static final Duration STALL_THRESHOLD = Duration.ofMillis(500);
+
     /** SLF4J logger — see logback.xml for the {@code component=MockGame} MDC. */
     private static final Logger LOG = LoggerFactory.getLogger(GameUdpReceiver.class);
 
@@ -64,18 +72,103 @@ public final class GameUdpReceiver {
 
     /**
      * Per-sender counters. Held in {@link AtomicLong}s so the values written by the single receive
-     * thread are visible to a test (or observer) reading them from another thread.
+     * thread are visible to a test (or observer) reading them from another thread. A datagram's
+     * whole update, and a {@link Stats} snapshot, run under this object's monitor, so a snapshot
+     * never mixes two datagrams' values.
      */
     static final class SenderStats {
 
         /** Datagrams successfully decoded and attributed to this sender. */
         private final AtomicLong received = new AtomicLong();
 
+        /** Sequence numbers that arrived at least once; guarded by this object's monitor. */
+        private final BitSet seen = new BitSet();
+
+        /** Distinct sequence numbers received; guarded by this object's monitor. */
+        private long uniqueReceived;
+
         /** Highest sequence number seen from this sender; {@code -1} until the first datagram. */
         private final AtomicLong highestSequence = new AtomicLong(-1);
 
         /** Count of forward gaps: datagrams whose sequence skipped past the expected next one. */
         private final AtomicLong discontinuities = new AtomicLong();
+
+        /** Datagrams that arrived after a higher sequence had: late or duplicated. */
+        private final AtomicLong outOfOrder = new AtomicLong();
+
+        /** {@link System#nanoTime()} of the latest arrival; written by the receive thread only. */
+        private long lastArrivalNanos;
+
+        /** Wall-clock time of the latest arrival; guarded by this object's monitor. */
+        private long lastArrivalMillis;
+
+        /** Longest time between two consecutive arrivals from this sender, in nanoseconds. */
+        private final AtomicLong maxArrivalGapNanos = new AtomicLong();
+
+        /** Arrival gaps of at least {@link #STALL_THRESHOLD}. */
+        private final AtomicLong stalls = new AtomicLong();
+
+        /** Sum of the transit times measured against the sender's timestamp, in milliseconds. */
+        private final AtomicLong transitSumMillis = new AtomicLong();
+
+        /** Largest transit time measured against the sender's timestamp, in milliseconds. */
+        private final AtomicLong transitMaxMillis = new AtomicLong();
+    }
+
+    /**
+     * What one sender's stream looked like, read at one moment. The measures a player feels are
+     * {@link #maxArrivalGap()} and {@link #stalls()}: a game freezes for as long as no data
+     * arrives, however small the loss percentage.
+     *
+     * @param received datagrams received, duplicates included
+     * @param uniqueReceived distinct sequence numbers received
+     * @param highestSequence highest sequence received, {@code -1} before the first
+     * @param discontinuities forward jumps in the sequence
+     * @param outOfOrder datagrams that arrived after a higher sequence had (late or duplicated)
+     * @param maxArrivalGap the longest time between two consecutive arrivals
+     * @param stalls arrival gaps of at least {@link #STALL_THRESHOLD}
+     * @param transitAvgMillis mean of arrival time minus the sender's timestamp; only meaningful
+     *     when both games read the same clock, as on one host
+     * @param transitMaxMillis largest such transit time; same caveat
+     * @param lastArrivalEpochMillis wall-clock time of the latest arrival, {@code 0} before the
+     *     first; lets a caller on the same host measure the silence before a cutoff of its own
+     */
+    public record Stats(
+            long received,
+            long uniqueReceived,
+            long highestSequence,
+            long discontinuities,
+            long outOfOrder,
+            Duration maxArrivalGap,
+            long stalls,
+            double transitAvgMillis,
+            long transitMaxMillis,
+            long lastArrivalEpochMillis) {
+
+        /** Scale of {@link #lossPercent()}. */
+        private static final double PERCENT = 100.0;
+
+        /**
+         * Datagrams sent but never received: the sequence numbers up to the highest seen, less
+         * those that arrived, each counted once however often it arrived. The first sequence
+         * numbers a sender stamps before the adapter's link is up count as lost too, so a session's
+         * loss is never zero.
+         *
+         * @return the loss count, never negative
+         */
+        public long lost() {
+            return Math.max(0, highestSequence + 1 - uniqueReceived);
+        }
+
+        /**
+         * {@link #lost()} as a percentage of the datagrams sent.
+         *
+         * @return the loss percentage, {@code 0} before the first datagram
+         */
+        public double lossPercent() {
+            long sent = highestSequence + 1;
+            return sent <= 0 ? 0 : PERCENT * lost() / sent;
+        }
     }
 
     /**
@@ -139,6 +232,33 @@ public final class GameUdpReceiver {
     }
 
     /**
+     * Everything counted from {@code senderId} so far.
+     *
+     * @param senderId a payload sender id
+     * @return the counters, all zero (highest sequence {@code -1}) if nothing has been received
+     */
+    public Stats stats(final int senderId) {
+        SenderStats s = stats.get(senderId);
+        if (s == null) {
+            return new Stats(0, 0, -1, 0, 0, Duration.ZERO, 0, 0, 0, 0);
+        }
+        synchronized (s) {
+            long received = s.received.get();
+            return new Stats(
+                    received,
+                    s.uniqueReceived,
+                    s.highestSequence.get(),
+                    s.discontinuities.get(),
+                    s.outOfOrder.get(),
+                    Duration.ofNanos(s.maxArrivalGapNanos.get()),
+                    s.stalls.get(),
+                    received == 0 ? 0 : (double) s.transitSumMillis.get() / received,
+                    s.transitMaxMillis.get(),
+                    s.lastArrivalMillis);
+        }
+    }
+
+    /**
      * The sender ids seen so far.
      *
      * @return an unmodifiable view of the ids with recorded counters
@@ -199,11 +319,15 @@ public final class GameUdpReceiver {
                     e.getMessage());
             return;
         }
-        record(datagram, packet.getSocketAddress());
+        record(datagram, packet.getSocketAddress(), System.nanoTime(), System.currentTimeMillis());
     }
 
     // Updates the sender's counters and logs at the appropriate level.
-    private void record(final GameDatagram datagram, final SocketAddress source) {
+    private void record(
+            final GameDatagram datagram,
+            final SocketAddress source,
+            final long arrivalNanos,
+            final long arrivalMillis) {
         int senderId = datagram.senderId();
         long sequence = datagram.sequence();
 
@@ -213,30 +337,76 @@ public final class GameUdpReceiver {
         if (first) {
             stats.put(senderId, s);
         }
-
-        long previousHighest = s.highestSequence.get();
-        if (previousHighest >= 0 && sequence > previousHighest + 1) {
-            s.discontinuities.incrementAndGet();
+        long count;
+        synchronized (s) {
+            count =
+                    update(
+                            s,
+                            first,
+                            sequence,
+                            datagram.timestampMillis(),
+                            arrivalNanos,
+                            arrivalMillis);
         }
-        if (sequence > previousHighest) {
-            s.highestSequence.set(sequence);
-        }
-        // Published last, after the values a reader reaches for once the count moves: a poller
-        // that awaits on received() would otherwise see the new count with the previous
-        // datagram's highest sequence and gap count.
-        long count = s.received.incrementAndGet();
 
         if (first) {
             LOG.info("first datagram from sender {} (seq {}) at {}", senderId, sequence, source);
         }
         LOG.debug(
-                "datagram from sender {}: seq {} (received {}, highest {}, gaps {}) from {}",
+                "datagram from sender {}: seq {} (received {}, highest {}, gaps {}, out of order"
+                        + " {}) from {}",
                 senderId,
                 sequence,
                 count,
                 s.highestSequence.get(),
                 s.discontinuities.get(),
+                s.outOfOrder.get(),
                 source);
+    }
+
+    // One datagram's update of its sender's counters; called under the sender's monitor.
+    private static long update(
+            final SenderStats s,
+            final boolean first,
+            final long sequence,
+            final long timestampMillis,
+            final long arrivalNanos,
+            final long arrivalMillis) {
+        if (!first) {
+            long gap = arrivalNanos - s.lastArrivalNanos;
+            s.maxArrivalGapNanos.accumulateAndGet(gap, Math::max);
+            if (gap >= STALL_THRESHOLD.toNanos()) {
+                s.stalls.incrementAndGet();
+            }
+        }
+        s.lastArrivalNanos = arrivalNanos;
+        s.lastArrivalMillis = arrivalMillis;
+        long transit = Math.max(0, arrivalMillis - timestampMillis);
+        s.transitSumMillis.addAndGet(transit);
+        s.transitMaxMillis.accumulateAndGet(transit, Math::max);
+
+        long previousHighest = s.highestSequence.get();
+        if (sequence >= 0 && sequence <= Integer.MAX_VALUE) {
+            if (!s.seen.get((int) sequence)) {
+                s.seen.set((int) sequence);
+                s.uniqueReceived++;
+            }
+        } else if (sequence > previousHighest) {
+            // Beyond what the set indexes: a new highest is new, anything else is taken as seen.
+            s.uniqueReceived++;
+        }
+        if (previousHighest >= 0 && sequence > previousHighest + 1) {
+            s.discontinuities.incrementAndGet();
+        }
+        if (sequence > previousHighest) {
+            s.highestSequence.set(sequence);
+        } else if (previousHighest >= 0) {
+            s.outOfOrder.incrementAndGet();
+        }
+        // Published last, after the values a reader reaches for once the count moves: a poller
+        // that awaits on received() without the monitor would otherwise see the new count with the
+        // previous datagram's highest sequence and gap count.
+        return s.received.incrementAndGet();
     }
 
     /** Logs one totals line per sender as the loop ends. */

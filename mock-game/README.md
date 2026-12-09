@@ -38,6 +38,10 @@ described under [Logging](#logging).
 | `--launch-delay-seconds <n>` | no | `5` | How long to sit in the lobby before launching the match unprompted. **Negative never auto-launches** — see below. |
 | `--lobby-timeout-seconds <n>` | no | wait forever | How long to wait in the lobby for a `HostGame` or `JoinGame` before giving up and exiting `75`. A game driven into a role never trips it. |
 | `--udp-drop-percent <n>` | no | `0` | Percentage of outbound peer datagrams the UDP sender suppresses, simulating a lossy link (WBS-5.1). The sequence number is still advanced, so the loss is visible to the receiving peer. |
+| `--send-interval-ms <ms>` | no | `100` | Milliseconds between peer-traffic rounds, one datagram per peer per round. |
+| `--packet-bytes <n>` | no | `20` | Size of every peer datagram, `20` (the bare header: sender, sequence, timestamp) to `512` (Forged Alliance's largest packet). The rest is zero padding. |
+| `--burst-size <n>` | no | `0` (no bursts) | Extra datagrams sent to each peer back to back every `--burst-interval-ms`, the way a busy game sends several packets at once. They take consecutive sequence numbers like any other datagram. |
+| `--burst-interval-ms <ms>` | no | `1000` | Milliseconds between bursts. Read only when `--burst-size` is positive, and must then be positive. |
 | `--crash-after-seconds <n>` | no | `-1` (never) | Seconds after the game first has a session to lose (a peer registers, or the match goes live) before it halts the JVM with no shutdown, simulating a crash and exiting `134` (WBS-5.2). Negative never crashes; `0` crashes immediately. See [Fault injection](../documentation/operations/harness-runbook.md#10-fault-injection-wbs-51-52). |
 
 ### `--launch-delay-seconds` is the flag a multi-peer host needs
@@ -91,7 +95,7 @@ dropping it: the transport cannot tell those apart, so a truncated frame or a de
 bug arrives identically to a peer that went away. The log line carries the underlying
 error.
 
-## The two log lines to assert on
+## The log lines to assert on
 
 A pipeline needs one line to confirm the run started with the configuration it meant,
 and one to confirm how it ended. These two are stable:
@@ -113,6 +117,28 @@ code, which is the more specific of the two — several statuses can map to one 
 
 Both go to stdout in the human-readable format above and to the JSONL log file in
 machine-readable form.
+
+A third, logged once per peer as the game ends (any exit that runs the shutdown sequence,
+so not `134`), says what that peer's traffic looked like over the whole run, as
+`key=value` pairs whose keys are only ever added at the end:
+
+```text
+peer traffic summary: player=2 sender=1 received=480 highestSequence=499 lost=20 lossPercent=4.0 outOfOrder=0 maxGapMs=612 stalls=1 transitAvgMs=1.3 transitMaxMs=40 lastArrivalEpochMs=1765300000000
+```
+
+| Key | Meaning |
+| :--- | :--- |
+| `received` | Datagrams from `sender` that arrived. |
+| `highestSequence`, `lost`, `lossPercent` | The highest sequence number seen, and the sequence numbers up to it that never arrived. The first datagrams a game sends before its adapter's link is up are lost by design, so a session's loss is never zero. |
+| `outOfOrder` | Datagrams that arrived after a higher sequence number had: late or duplicated. |
+| `maxGapMs` | The longest time between two consecutive arrivals from `sender`. This is what a player feels as a stutter, and a low loss percentage can hide it. |
+| `stalls` | Gaps between consecutive arrivals of 500 ms or more. FA simulates ten ticks a second, so half a second without data is a hitch a player sees. |
+| `transitAvgMs`, `transitMaxMs` | Arrival time minus the sender's own timestamp. One-way latency when both games read the same clock, as every game of a localhost session does; across hosts it includes the clocks' offset. |
+| `lastArrivalEpochMs` | Wall-clock time of the last arrival from `sender`, `0` if none. `maxGapMs` measures a gap only when the next datagram ends it, so a caller on the same host compares this with its own end of measurement to catch a stream that stopped and never resumed. |
+
+The once-a-second progress line that `mock-client session` reads (`player 2 peer traffic
+from player 1: 480 datagrams, highest sequence 499, gaps 3`) now ends with `, out of order
+<n>, longest arrival gap <ms> ms`, so the same evidence is visible while the run is going.
 
 ## Logging
 
@@ -143,9 +169,11 @@ harness sets it per child when it spawns one; see
 5. Launches the match — on the launch-delay timer, or when told to. If nothing ever
    drives it into a role and `--lobby-timeout-seconds` was set, it gives up here and
    exits `75` instead.
-6. Exchanges peer traffic for the duration of the match: one datagram per peer every
-   100 ms on the lobby port, with per-sender sequence numbers so the receiving side can
-   see loss (WBS-4.3.2). `--udp-drop-percent` suppresses a share of the outbound ones.
+6. Exchanges peer traffic for the duration of the match: by default one 20-byte datagram
+   per peer every 100 ms on the lobby port (`--send-interval-ms`, `--packet-bytes`, and
+   bursts with `--burst-size` and `--burst-interval-ms` change that), with per-sender
+   sequence numbers and timestamps so the receiving side can see loss, reordering and
+   stalls (WBS-4.3.2). `--udp-drop-percent` suppresses a share of the outbound ones.
    If `--crash-after-seconds` was set, the game halts that many seconds after its first
    peer registers or its match goes live, whichever comes first, and exits `134`
    without reaching step 7.

@@ -14,6 +14,11 @@
 # and Cloudflare, and whatever .xyz runs beyond the tags gitops-stack declares. The adapters still
 # report telemetry to FAF's test service, as every harness launch does (IceAdapterLauncher).
 #
+# A second, advisory session then runs the same command on faf-pioneer, the Go adapter, built from
+# source at a pinned commit, against a faf-icebreaker brought up in the same stack (#pioneer). It
+# cannot fail the job: it starts after the Java session's verdict, and the summary reports it on a
+# line of its own. It is advisory until it has been measured the way this job was before it gated.
+#
 # Everything the stack is built from is pinned, and a pin decays: .xyz follows gitops-stack's
 # develop branch and this job does not. The summary shows the pin's date, its age and whether
 # develop has moved, and on main and the schedule it warns once the pin is 30 days old and develop
@@ -88,6 +93,14 @@ jobs:
       LOCAL_ACCOUNT_IDS: "1 7"
       PEERS: "2"
       WORK: ${{ github.workspace }}/session-run
+      # FAForever/faf-pioneer's main at the pin, committed 2026-12-05, built for the advisory
+      # pioneer session. Bump it like the gitops-stack pin; a pioneer release would do as well.
+      PIONEER_COMMIT: 251eff9ade49e388551fc3224a5be8e095f5b4e3
+      PIONEER_WORK: ${{ github.workspace }}/session-run-pioneer
+      # Where the job forwards the stack's faf-icebreaker. Its IngressRoute is on traefik's
+      # websecure entry point only, which the job does not forward, so the service is reached
+      # directly.
+      ICEBREAKER_API_ROOT: http://127.0.0.1:18080
       STACK_LOGS: ${{ github.workspace }}/stack-logs
 
     steps:
@@ -121,6 +134,39 @@ jobs:
         id: build
         timeout-minutes: 10
         run: ./gradlew downloadIceAdapter :mock-client:shadowJar :mock-game:shadowJar
+
+      # The advisory pioneer session's adapter. Every step of it continues on error, so nothing
+      # about pioneer can fail the required job; a failure shows in the summary instead.
+      - name: Check out faf-pioneer at the pin
+        id: pioneer-source
+        continue-on-error: true
+        uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          repository: FAForever/faf-pioneer
+          ref: ${{ env.PIONEER_COMMIT }}
+          path: faf-pioneer
+          persist-credentials: false
+
+      - name: Set up Go for faf-pioneer
+        id: pioneer-go
+        if: steps.pioneer-source.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-go@v6
+        timeout-minutes: 5
+        with:
+          go-version-file: faf-pioneer/go.mod
+          cache: false
+
+      - name: Build faf-pioneer
+        id: pioneer-build
+        if: steps.pioneer-go.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: faf-pioneer
+        run: |
+          go build -o "$RUNNER_TEMP/faf-pioneer" ./cmd/faf-adapter
+          echo "PIONEER_BINARY=$RUNNER_TEMP/faf-pioneer" >> "$GITHUB_ENV"
 
       - name: Install the pinned stack tools
         id: tools
@@ -316,6 +362,106 @@ jobs:
           UNIQUE_ID: placeholder
         run: scripts/ci/run-session.sh "$WORK"
 
+      # Right after the Java session, so that what the pioneer steps below do to the cluster is
+      # never taken for a fault during it. The report reads the snapshot.
+      - name: Check the stack after the session
+        if: always()
+        timeout-minutes: 2
+        env:
+          SESSION_OUTCOME: ${{ steps.session.outcome }}
+        run: |
+          # After a failed Java session only: was the stack still sound on the session's path? The
+          # traefik forward exiting, the lobby no longer answering, or a pod that is not running or
+          # (re)started after the stack was ready would each fail a session with no fault in the
+          # harness. Hydra, its Postgres and its forward are left out: the tokens are minted by then,
+          # and the lobby already holds Hydra's keys. Finished pods are skipped too: a setup job whose
+          # first pod failed during the bring-up, inside tilt's grace period, leaves that pod Failed.
+          broken=""
+          if [ "$SESSION_OUTCOME" = failure ] && [ -n "${STACK_READY_AT:-}" ]; then
+            if ! kill -0 "$(cat "$RUNNER_TEMP/forward-traefik.pid")" 2>/dev/null; then
+              broken="$broken the traefik port-forward exited;"
+            fi
+            code=$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' \
+              -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+              -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://ws.faforever.localhost:8080/ || true)
+            if [ "$code" != 101 ]; then
+              broken="$broken the lobby answered $code, not 101;"
+            fi
+            for ns in faf-apps faf-infra traefik; do
+              while read -r container; do
+                broken="$broken $container is not running or restarted during the session;"
+              done < <(kubectl get pods -n "$ns" -o json --request-timeout=20s | jq -r --argjson ready "$STACK_READY_AT" '
+                .items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed")
+                | select(.metadata.name | test("^(ory-hydra-|postgres-|faf-icebreaker-)") | not)
+                | .metadata.name as $pod
+                | .status.containerStatuses[]?
+                | select(.state.running == null
+                         or (.state.running.startedAt | fromdateiso8601) > $ready)
+                | "\($pod)/\(.name)"')
+            done
+          fi
+          echo "STACK_BROKEN=$broken" >> "$GITHUB_ENV"
+
+      # The advisory pioneer session (#pioneer). faf-icebreaker is brought up only now, by a second
+      # tilt ci that adds it to the resources the first one ran, so that it cannot hold up or fail
+      # the Java session. gitops-stack runs no TURN server, so the adapters get no ICE servers from
+      # the icebreaker and connect over host candidates, which is enough on one runner. The
+      # icebreaker's Deployment mounts the geoip-pvc claim, which gitops-stack's local setup does
+      # not create; it reads the database behind it only for Xirsys, which is off, so an empty claim
+      # is enough.
+      - name: Bring faf-icebreaker up for the pioneer session
+        id: icebreaker
+        if: ${{ !cancelled() && steps.mint.outcome == 'success' && env.PIONEER_BINARY != '' }}
+        continue-on-error: true
+        timeout-minutes: 13
+        working-directory: gitops-stack
+        run: |
+          set -o pipefail
+          kubectl apply -n faf-apps -f - <<'EOF'
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: geoip-pvc
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 16Mi
+          EOF
+          tilt ci --timeout 10m -- --run faf-lobby-server --run ory-hydra-create-client-2 --run faf-icebreaker 2>&1 |
+            tee "$STACK_LOGS/tilt-ci-icebreaker.log"
+          kubectl port-forward -n faf-apps svc/faf-icebreaker 18080:8080 \
+            < /dev/null > "$STACK_LOGS/forward-icebreaker.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/forward-icebreaker.pid"
+          for _ in $(seq 60); do
+            if [ "$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' "$ICEBREAKER_API_ROOT/q/health" || true)" = 200 ]; then
+              break
+            fi
+            sleep 1
+          done
+          # The adapters exchange the lobby token for an icebreaker session, so the icebreaker
+          # has to accept a token from the stack's Hydra. Asked once here, so that a refusal is
+          # named as the stack's rather than surfacing as two adapters that never connect.
+          first=$(find "$TOKENS" -name '*.txt' | sort | head -1)
+          code=$(curl -s -o "$STACK_LOGS/icebreaker-token-check.txt" -w '%{http_code}' --max-time 10 \
+            -H "Authorization: Bearer $(cat "$first")" -H 'Content-Type: application/json' \
+            -d '{"gameId": 1}' "$ICEBREAKER_API_ROOT/session/token" || true)
+          if [ "$code" != 200 ]; then
+            echo "::warning title=Pioneer session::the stack's faf-icebreaker answered $code to a Hydra token at /session/token"
+            exit 1
+          fi
+
+      - name: Run a pioneer session against the local lobby (advisory)
+        id: pioneer-session
+        if: ${{ !cancelled() && steps.icebreaker.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          LOBBY_URL: ws://ws.faforever.localhost:8080
+          UNIQUE_ID: placeholder
+          ICE_ADAPTER_FLAVOUR: pioneer
+        run: scripts/ci/run-session.sh "$PIONEER_WORK"
+
       # Before the teardown, since it reads the cluster. The first step that did not succeed says
       # which side failed: the harness (its build or its session) or the stack. A failed session is
       # the harness's unless the stack was found broken after it.
@@ -354,36 +500,6 @@ jobs:
             fi
           done
           verdict=$(grep -oE 'session: (PASS|FAIL)[^"]*' "$log" 2>/dev/null | head -1 || true)
-          # After a failed session only: was the stack still sound on the session's path? The
-          # traefik forward exiting, the lobby no longer answering, or a pod that is not running or
-          # (re)started after the stack was ready would each fail a session with no fault in the
-          # harness. Hydra, its Postgres and its forward are left out: the tokens are minted by then,
-          # and the lobby already holds Hydra's keys. Finished pods are skipped too: a setup job whose
-          # first pod failed during the bring-up, inside tilt's grace period, leaves that pod Failed.
-          broken=""
-          if [ "$first" = session ] && [ -n "${STACK_READY_AT:-}" ]; then
-            if ! kill -0 "$(cat "$RUNNER_TEMP/forward-traefik.pid")" 2>/dev/null; then
-              broken="$broken the traefik port-forward exited;"
-            fi
-            code=$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' \
-              -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
-              -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://ws.faforever.localhost:8080/ || true)
-            if [ "$code" != 101 ]; then
-              broken="$broken the lobby answered $code, not 101;"
-            fi
-            for ns in faf-apps faf-infra traefik; do
-              while read -r container; do
-                broken="$broken $container is not running or restarted during the session;"
-              done < <(kubectl get pods -n "$ns" -o json --request-timeout=20s | jq -r --argjson ready "$STACK_READY_AT" '
-                .items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed")
-                | select(.metadata.name | test("^(ory-hydra-|postgres-)") | not)
-                | .metadata.name as $pod
-                | .status.containerStatuses[]?
-                | select(.state.running == null
-                         or (.state.running.startedAt | fromdateiso8601) > $ready)
-                | "\($pod)/\(.name)"')
-            done
-          fi
           if [ -z "$first" ] && [ "$JOB_STATUS" = success ]; then
             result="Passed"
           elif [ -z "$first" ]; then
@@ -396,9 +512,9 @@ jobs:
           elif [ "$how" = cancelled ]; then
             result="Cancelled during $(phase "$first"), by the job's time cap or a newer run"
             echo "::error title=Local-stack job::cancelled during $(phase "$first")"
-          elif [ "$first" = session ] && [ -n "$broken" ]; then
-            result="The stack failed during the session:$broken"
-            echo "::error title=Local stack failed during the session::$broken"
+          elif [ "$first" = session ] && [ -n "${STACK_BROKEN:-}" ]; then
+            result="The stack failed during the session:$STACK_BROKEN"
+            echo "::error title=Local stack failed during the session::$STACK_BROKEN"
           elif [ "$first" = build ]; then
             result="The harness failed: its jars did not build"
             echo "::error title=Harness failed::its jars did not build"
@@ -457,6 +573,16 @@ jobs:
               echo "- Stack ready $(since "$STACK_READY_AT") after the job started"
             fi
             echo "- Finished $(since "$now") after the job started"
+            pioneer_how=$(jq -r '."pioneer-session".outcome // "not run"' <<< "$STEPS_JSON")
+            pioneer_verdict=$(grep -oE 'session: (PASS|FAIL)[^"]*' "$PIONEER_WORK/logs/mockclient.jsonl" 2>/dev/null | head -1 || true)
+            if [ "$pioneer_how" = "not run" ] || [ "$pioneer_how" = skipped ]; then
+              for id in pioneer-source pioneer-go pioneer-build icebreaker; do
+                if [ "$(jq -r --arg id "$id" '.[$id].outcome // "not run"' <<< "$STEPS_JSON")" = failure ]; then
+                  pioneer_how="not run: step $id failed"
+                fi
+              done
+            fi
+            echo "- Pioneer session (advisory, faf-pioneer \`${PIONEER_COMMIT:0:8}\`): ${pioneer_verdict:-$pioneer_how}"
             echo "- gitops-stack \`${GITOPS_STACK_COMMIT:0:8}\` from ${pin_date:-an unknown date}, ${age:-?} days old; $upstream"
             echo "- Test data from FAForever/db \`${FAF_DB_COMMIT:0:8}\`"
             echo
@@ -494,6 +620,20 @@ jobs:
               fi
             done
           done
+
+      # The pioneer session is advisory, so its failure does not fail the job and the collection
+      # above would not run for it: this one does, before the teardown deletes the cluster, and its
+      # own upload after the teardown.
+      - name: Collect the stack's logs for the pioneer session
+        if: ${{ !cancelled() && (steps.pioneer-session.outcome == 'failure' || steps.icebreaker.outcome == 'failure') }}
+        timeout-minutes: 3
+        run: |
+          mkdir -p "$STACK_LOGS"
+          for pod in $(kubectl get pods -n faf-apps -o name -l app=faf-icebreaker 2>/dev/null); do
+            kubectl logs -n faf-apps "$pod" --all-containers --prefix --timestamps \
+              > "$STACK_LOGS/faf-apps-${pod#pod/}.log" 2>&1 || true
+          done
+          kubectl get pods -A -o wide > "$STACK_LOGS/pods.txt" 2>&1 || true
 
       # The tokens are signed by a Hydra that dies with the cluster, but nothing is left to chance.
       - name: Remove the token files
@@ -536,12 +676,29 @@ jobs:
           if pgrep -af -- '-jar [^ ]*(faf-ice-adapter\.jar|mock-(game|client)-[^ ]*-all\.jar)'; then
             left="$left an adapter, game or client JVM;"
           fi
+          if pgrep -af -- "$RUNNER_TEMP/faf-pioneer"; then
+            left="$left a faf-pioneer adapter;"
+          fi
           if [ -n "$left" ]; then
             echo "::error title=Teardown::these outlived the teardown:$left"
             echo "**Teardown failed, left running:$left**" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "nothing is left running"
+
+      # Advisory too: a failed upload must not fail the required job.
+      - name: Upload the pioneer session's logs
+        if: ${{ !cancelled() && (steps.pioneer-session.outcome == 'failure' || steps.icebreaker.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        timeout-minutes: 5
+        with:
+          name: local-stack-pioneer-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            session-run-pioneer/logs/
+            stack-logs/
+          retention-days: 14
+          if-no-files-found: warn
 
       # The session's JSONL logs (the client's lines with every adapter's and game's output, and each
       # game's own file) and the stack's. The token files are under RUNNER_TEMP and already deleted.

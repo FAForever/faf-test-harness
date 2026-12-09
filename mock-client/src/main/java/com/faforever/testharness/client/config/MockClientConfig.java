@@ -92,6 +92,24 @@ import java.util.OptionalInt;
  *     itself without an orderly shutdown, standing in for a game crash (WBS-5.2); negative, the
  *     default, never crashes. Passed through to mock-game as {@code --crash-after-seconds}, and
  *     emitted only when set so a run that asks for no fault produces the argv it always did
+ * @param iceAdapterFlavour which ICE adapter {@code iceAdapterBinaryPath} is, and so how the client
+ *     drives it; {@link IceAdapterFlavour#JAVA}, the default, is faf-ice-adapter over JSON-RPC
+ * @param icebreakerApiRoot the faf-icebreaker API root a {@link IceAdapterFlavour#PIONEER} adapter
+ *     signals through, passed as its {@code --api-root}; required for that flavour, unused by the
+ *     Java adapter
+ * @param iceAdapterAccessTokenFile file holding the access token a {@link
+ *     IceAdapterFlavour#PIONEER} adapter exchanges for an icebreaker session; read by the no-lobby
+ *     diagnostics, and by a lobby session in place of its own lobby token when set
+ * @param iceAdapterExtraArgs further arguments appended to the adapter's command line, for options
+ *     the harness has no flag of its own for; empty by default
+ * @param mockGameSendIntervalMs milliseconds between the launched mock-game's peer-traffic rounds,
+ *     passed as its {@code --send-interval-ms} when it differs from mock-game's own default
+ * @param mockGamePacketBytes size of the launched mock-game's peer datagrams, passed as its {@code
+ *     --packet-bytes} when it differs from mock-game's own default
+ * @param mockGameBurstSize extra datagrams per peer the launched mock-game sends at every burst,
+ *     passed as its {@code --burst-size} when positive
+ * @param mockGameBurstIntervalMs milliseconds between the launched mock-game's bursts, passed as
+ *     its {@code --burst-interval-ms} together with a positive {@code mockGameBurstSize}
  */
 public record MockClientConfig(
         URI lobbyWebSocketUrl,
@@ -122,7 +140,30 @@ public record MockClientConfig(
         Optional<GameQueueConfig> queueConfig,
         int iceRelayDelayMs,
         int mockGameUdpDropPercent,
-        int mockGameCrashAfterSeconds) {
+        int mockGameCrashAfterSeconds,
+        IceAdapterFlavour iceAdapterFlavour,
+        Optional<URI> icebreakerApiRoot,
+        Optional<Path> iceAdapterAccessTokenFile,
+        List<String> iceAdapterExtraArgs,
+        int mockGameSendIntervalMs,
+        int mockGamePacketBytes,
+        int mockGameBurstSize,
+        int mockGameBurstIntervalMs) {
+
+    /** Default for {@code mockGameSendIntervalMs}: mock-game's own cadence. */
+    public static final int DEFAULT_MOCK_GAME_SEND_INTERVAL_MS = 100;
+
+    /** Default for {@code mockGamePacketBytes}: mock-game's bare 20-byte datagram. */
+    public static final int DEFAULT_MOCK_GAME_PACKET_BYTES = 20;
+
+    /** Default for {@code mockGameBurstIntervalMs}: mock-game's own. */
+    public static final int DEFAULT_MOCK_GAME_BURST_INTERVAL_MS = 1000;
+
+    /** Smallest {@code mockGamePacketBytes}: mock-game's datagram header. */
+    private static final int MIN_PACKET_BYTES = 20;
+
+    /** Largest {@code mockGamePacketBytes}: Forged Alliance's largest game packet. */
+    private static final int MAX_PACKET_BYTES = 512;
 
     /** Upper bound for {@code mockGameUdpDropPercent}; mirrors mock-game's own range check. */
     private static final int MAX_PERCENT = 100;
@@ -292,6 +333,125 @@ public record MockClientConfig(
             throw new IllegalArgumentException(
                     "mockGameUdpDropPercent must be between 0 and 100: " + mockGameUdpDropPercent);
         }
+
+        iceAdapterFlavour = iceAdapterFlavour == null ? IceAdapterFlavour.JAVA : iceAdapterFlavour;
+        icebreakerApiRoot = icebreakerApiRoot == null ? Optional.empty() : icebreakerApiRoot;
+        iceAdapterAccessTokenFile =
+                iceAdapterAccessTokenFile == null ? Optional.empty() : iceAdapterAccessTokenFile;
+        iceAdapterExtraArgs =
+                iceAdapterExtraArgs == null ? List.of() : List.copyOf(iceAdapterExtraArgs);
+        requireAdapterAndTraffic(
+                iceAdapterFlavour,
+                icebreakerApiRoot,
+                mockGameSendIntervalMs,
+                mockGamePacketBytes,
+                mockGameBurstSize,
+                mockGameBurstIntervalMs);
+    }
+
+    /**
+     * A configuration on the Java adapter with mock-game's default traffic: the constructor every
+     * caller used before the adapter flavour and the traffic options existed.
+     *
+     * @param lobbyWebSocketUrl see the record
+     * @param oauthTokenUrl see the record
+     * @param oauthAuthEndpoint see the record
+     * @param oauthRedirectUri see the record
+     * @param oauthScopes see the record
+     * @param oauthClientId see the record
+     * @param oauthRefreshTokenFile see the record
+     * @param oauthAccessTokenFile see the record
+     * @param uniqueId see the record
+     * @param clientVersion see the record
+     * @param userAgent see the record
+     * @param uidBinaryPath see the record
+     * @param iceAdapterBinaryPath see the record
+     * @param mockGameBinaryPath see the record
+     * @param iceAdapterRpcPort see the record
+     * @param iceAdapterGpgNetPort see the record
+     * @param iceAdapterLobbyPort see the record
+     * @param iceAdapterGameId see the record
+     * @param mockGameLaunchDelaySeconds see the record
+     * @param logLevel see the record
+     * @param logFile see the record
+     * @param playerIdOverride see the record
+     * @param playerLogin see the record
+     * @param hostConfig see the record
+     * @param joinConfig see the record
+     * @param queueConfig see the record
+     * @param iceRelayDelayMs see the record
+     * @param mockGameUdpDropPercent see the record
+     * @param mockGameCrashAfterSeconds see the record
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public MockClientConfig(
+            final URI lobbyWebSocketUrl,
+            final URI oauthTokenUrl,
+            final URI oauthAuthEndpoint,
+            final URI oauthRedirectUri,
+            final String oauthScopes,
+            final String oauthClientId,
+            final Path oauthRefreshTokenFile,
+            final Optional<Path> oauthAccessTokenFile,
+            final Optional<String> uniqueId,
+            final String clientVersion,
+            final String userAgent,
+            final Optional<Path> uidBinaryPath,
+            final Path iceAdapterBinaryPath,
+            final Path mockGameBinaryPath,
+            final int iceAdapterRpcPort,
+            final int iceAdapterGpgNetPort,
+            final int iceAdapterLobbyPort,
+            final int iceAdapterGameId,
+            final int mockGameLaunchDelaySeconds,
+            final String logLevel,
+            final Optional<Path> logFile,
+            final OptionalInt playerIdOverride,
+            final String playerLogin,
+            final Optional<GameHostConfig> hostConfig,
+            final Optional<GameJoinConfig> joinConfig,
+            final Optional<GameQueueConfig> queueConfig,
+            final int iceRelayDelayMs,
+            final int mockGameUdpDropPercent,
+            final int mockGameCrashAfterSeconds) {
+        this(
+                lobbyWebSocketUrl,
+                oauthTokenUrl,
+                oauthAuthEndpoint,
+                oauthRedirectUri,
+                oauthScopes,
+                oauthClientId,
+                oauthRefreshTokenFile,
+                oauthAccessTokenFile,
+                uniqueId,
+                clientVersion,
+                userAgent,
+                uidBinaryPath,
+                iceAdapterBinaryPath,
+                mockGameBinaryPath,
+                iceAdapterRpcPort,
+                iceAdapterGpgNetPort,
+                iceAdapterLobbyPort,
+                iceAdapterGameId,
+                mockGameLaunchDelaySeconds,
+                logLevel,
+                logFile,
+                playerIdOverride,
+                playerLogin,
+                hostConfig,
+                joinConfig,
+                queueConfig,
+                iceRelayDelayMs,
+                mockGameUdpDropPercent,
+                mockGameCrashAfterSeconds,
+                IceAdapterFlavour.JAVA,
+                Optional.empty(),
+                Optional.empty(),
+                List.of(),
+                DEFAULT_MOCK_GAME_SEND_INTERVAL_MS,
+                DEFAULT_MOCK_GAME_PACKET_BYTES,
+                0,
+                DEFAULT_MOCK_GAME_BURST_INTERVAL_MS);
     }
 
     /**
@@ -302,5 +462,77 @@ public record MockClientConfig(
      */
     public Duration iceRelayDelay() {
         return Duration.ofMillis(iceRelayDelayMs);
+    }
+
+    /**
+     * What is wrong with a set of mock-game traffic options, in the words of their flags, or {@code
+     * null} when nothing is. Shared with the no-lobby {@code launch-game} path, which validates its
+     * own slice.
+     *
+     * @param sendIntervalMs milliseconds between rounds
+     * @param packetBytes datagram size
+     * @param burstSize datagrams per burst
+     * @param burstIntervalMs milliseconds between bursts
+     * @return the problem, or {@code null}
+     */
+    static String mockGameTrafficProblem(
+            final int sendIntervalMs,
+            final int packetBytes,
+            final int burstSize,
+            final int burstIntervalMs) {
+        if (sendIntervalMs < 1) {
+            return "--mock-game-send-interval-ms must be positive; got " + sendIntervalMs;
+        }
+        if (packetBytes < MIN_PACKET_BYTES || packetBytes > MAX_PACKET_BYTES) {
+            return "--mock-game-packet-bytes must be between "
+                    + MIN_PACKET_BYTES
+                    + " and "
+                    + MAX_PACKET_BYTES
+                    + "; got "
+                    + packetBytes;
+        }
+        if (burstSize < 0) {
+            return "--mock-game-burst-size must not be negative; got " + burstSize;
+        }
+        if (burstSize > 0 && burstIntervalMs < 1) {
+            return "--mock-game-burst-interval-ms must be positive when --mock-game-burst-size is"
+                    + " set; got "
+                    + burstIntervalMs;
+        }
+        return null;
+    }
+
+    /**
+     * Rejects a pioneer adapter with no icebreaker, and mock-game traffic options out of range.
+     * Pioneer has a default {@code --api-root} of its own, FAF's production icebreaker; the harness
+     * never targets production, so it refuses to launch pioneer without one rather than leave it to
+     * that default.
+     *
+     * @param flavour the adapter flavour
+     * @param apiRoot the icebreaker API root
+     * @param sendIntervalMs milliseconds between rounds
+     * @param packetBytes datagram size
+     * @param burstSize datagrams per burst
+     * @param burstIntervalMs milliseconds between bursts
+     * @throws IllegalArgumentException naming the problem
+     */
+    private static void requireAdapterAndTraffic(
+            final IceAdapterFlavour flavour,
+            final Optional<URI> apiRoot,
+            final int sendIntervalMs,
+            final int packetBytes,
+            final int burstSize,
+            final int burstIntervalMs) {
+        if (flavour == IceAdapterFlavour.PIONEER && apiRoot.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "--ice-adapter-flavour=pioneer needs --icebreaker-api-root, the faf-icebreaker"
+                            + " the adapter signals through (FAF's test environment is"
+                            + " https://api.faforever.xyz/ice)");
+        }
+        String problem =
+                mockGameTrafficProblem(sendIntervalMs, packetBytes, burstSize, burstIntervalMs);
+        if (problem != null) {
+            throw new IllegalArgumentException(problem);
+        }
     }
 }

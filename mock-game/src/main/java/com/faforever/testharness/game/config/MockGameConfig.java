@@ -1,5 +1,7 @@
 package com.faforever.testharness.game.config;
 
+import com.faforever.testharness.game.net.GameDatagram;
+import com.faforever.testharness.game.net.TrafficProfile;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
@@ -41,6 +43,14 @@ import java.util.Optional;
  * @param crashAfterSeconds how long after the game enters a real session it halts the JVM without
  *     an orderly shutdown, standing in for a game crash (WBS-5.2); negative, the default, never
  *     crashes. Read through {@link #crashDelay()} rather than directly
+ * @param sendIntervalMillis milliseconds between the regular peer-traffic rounds, one datagram per
+ *     peer per round; {@code 100} is the cadence the game has always had
+ * @param packetBytes size of every peer datagram, {@code 20} (the bare header, as always) to {@code
+ *     512} (Forged Alliance's largest packet)
+ * @param burstSize extra datagrams sent to each peer back to back every {@code
+ *     burstIntervalMillis}; {@code 0}, the default, sends no bursts
+ * @param burstIntervalMillis milliseconds between bursts; read only when {@code burstSize} is
+ *     positive
  */
 public record MockGameConfig(
         int gpgNetPort,
@@ -52,7 +62,81 @@ public record MockGameConfig(
         int launchDelaySeconds,
         int lobbyTimeoutSeconds,
         int udpDropPercent,
-        int crashAfterSeconds) {
+        int crashAfterSeconds,
+        int sendIntervalMillis,
+        int packetBytes,
+        int burstSize,
+        int burstIntervalMillis) {
+
+    /** Default for {@code sendIntervalMillis}: the cadence mock-game has always used. */
+    public static final int DEFAULT_SEND_INTERVAL_MILLIS = 100;
+
+    /** Default for {@code packetBytes}: the bare datagram header, as mock-game always sent. */
+    public static final int DEFAULT_PACKET_BYTES = GameDatagram.BYTES;
+
+    /** Default for {@code burstIntervalMillis}, read only once bursts are switched on. */
+    public static final int DEFAULT_BURST_INTERVAL_MILLIS = 1000;
+
+    /**
+     * A config with today's traffic: one bare datagram per peer every 100 ms, no bursts. The
+     * constructor every caller used before the traffic options existed.
+     *
+     * @param gpgNetPort see the record
+     * @param lobbyPort see the record
+     * @param playerId see the record
+     * @param playerLogin see the record
+     * @param gameUid see the record
+     * @param gameOptions see the record
+     * @param launchDelaySeconds see the record
+     * @param lobbyTimeoutSeconds see the record
+     * @param udpDropPercent see the record
+     * @param crashAfterSeconds see the record
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public MockGameConfig(
+            final int gpgNetPort,
+            final int lobbyPort,
+            final int playerId,
+            final String playerLogin,
+            final int gameUid,
+            final Map<String, String> gameOptions,
+            final int launchDelaySeconds,
+            final int lobbyTimeoutSeconds,
+            final int udpDropPercent,
+            final int crashAfterSeconds) {
+        this(
+                gpgNetPort,
+                lobbyPort,
+                playerId,
+                playerLogin,
+                gameUid,
+                gameOptions,
+                launchDelaySeconds,
+                lobbyTimeoutSeconds,
+                udpDropPercent,
+                crashAfterSeconds,
+                DEFAULT_SEND_INTERVAL_MILLIS,
+                DEFAULT_PACKET_BYTES,
+                0,
+                DEFAULT_BURST_INTERVAL_MILLIS);
+    }
+
+    /**
+     * The peer traffic this game sends, as the traffic session wants it.
+     *
+     * @return the interval, datagram size and bursts
+     * @throws IllegalArgumentException if a value is out of range; {@link MockGameCli} rejects
+     *     those first, as a usage error
+     */
+    public TrafficProfile trafficProfile() {
+        return new TrafficProfile(
+                Duration.ofMillis(sendIntervalMillis),
+                packetBytes,
+                burstSize,
+                // Unread without bursts, and zero there, so a run that asks for no bursts has
+                // exactly the profile mock-game always had.
+                burstSize > 0 ? Duration.ofMillis(burstIntervalMillis) : Duration.ZERO);
+    }
 
     /**
      * The auto-launch delay as the lifecycle wants it: a duration to arm the timer with, or empty

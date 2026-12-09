@@ -5,7 +5,9 @@ import java.net.DatagramSocket;
 import java.net.SocketException;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,14 +66,6 @@ public final class GameTrafficSession implements AutoCloseable {
     /** SLF4J logger — see logback.xml for the {@code component=MockGame} MDC. */
     private static final Logger LOG = LoggerFactory.getLogger(GameTrafficSession.class);
 
-    /**
-     * Delay between send rounds. A judgement call, not a measurement: nothing on the wire depends
-     * on the rate, and at 20 bytes a datagram this is negligible either way. Slow enough that a
-     * session does not flood its own logs, fast enough that a few seconds of a live session is
-     * enough evidence for the exchange test.
-     */
-    private static final Duration CADENCE = Duration.ofMillis(100);
-
     /** How often {@link #logProgress(boolean)} samples the receiver's counters. */
     private static final Duration PROGRESS_INTERVAL = Duration.ofSeconds(1);
 
@@ -94,8 +88,8 @@ public final class GameTrafficSession implements AutoCloseable {
      */
     private final int dropPercent;
 
-    /** Delay between send rounds; {@link #CADENCE} outside tests. */
-    private final Duration cadence;
+    /** Interval, datagram size and bursts of the outbound traffic. */
+    private final TrafficProfile profile;
 
     /** Progress sampling interval; {@link #PROGRESS_INTERVAL} outside tests. */
     private final Duration progressInterval;
@@ -140,7 +134,20 @@ public final class GameTrafficSession implements AutoCloseable {
      * @throws IllegalArgumentException if {@code dropPercent} is outside {@code 0} to {@code 100}
      */
     public GameTrafficSession(final int playerId, final int dropPercent) {
-        this(playerId, dropPercent, CADENCE, PROGRESS_INTERVAL);
+        this(playerId, dropPercent, TrafficProfile.DEFAULT);
+    }
+
+    /**
+     * Creates a session that sends the traffic {@code profile} describes.
+     *
+     * @param playerId this game's FAF player id, as the lobby assigned it
+     * @param dropPercent percentage of outbound datagrams to suppress, {@code 0} to {@code 100}
+     * @param profile interval, datagram size and bursts of the outbound traffic
+     * @throws IllegalArgumentException if {@code dropPercent} is outside {@code 0} to {@code 100}
+     */
+    public GameTrafficSession(
+            final int playerId, final int dropPercent, final TrafficProfile profile) {
+        this(playerId, dropPercent, profile, PROGRESS_INTERVAL);
     }
 
     /**
@@ -161,13 +168,30 @@ public final class GameTrafficSession implements AutoCloseable {
             final int dropPercent,
             final Duration cadence,
             final Duration progressInterval) {
+        this(playerId, dropPercent, TrafficProfile.steady(cadence), progressInterval);
+    }
+
+    /**
+     * Creates a session with an explicit profile and sampling interval, for tests.
+     *
+     * @param playerId this game's FAF player id
+     * @param dropPercent percentage of outbound datagrams to suppress, {@code 0} to {@code 100}
+     * @param profile interval, datagram size and bursts of the outbound traffic
+     * @param progressInterval how often the receiver's counters are sampled; must be positive
+     * @throws IllegalArgumentException if {@code dropPercent} is outside {@code 0} to {@code 100}
+     */
+    GameTrafficSession(
+            final int playerId,
+            final int dropPercent,
+            final TrafficProfile profile,
+            final Duration progressInterval) {
         if (dropPercent < 0 || dropPercent > MAX_DROP_PERCENT) {
             throw new IllegalArgumentException(
                     "dropPercent must be between 0 and 100: " + dropPercent);
         }
         this.playerId = playerId;
         this.dropPercent = dropPercent;
-        this.cadence = cadence;
+        this.profile = Objects.requireNonNull(profile, "profile");
         this.progressInterval = progressInterval;
     }
 
@@ -197,7 +221,7 @@ public final class GameTrafficSession implements AutoCloseable {
             return;
         }
         bindFailed = false;
-        sender = new GameUdpSender(playerId, socket, cadence, dropPercent);
+        sender = new GameUdpSender(playerId, socket, profile, dropPercent);
         receiver = new GameUdpReceiver(socket);
         progress = GameTicker.realTime(progressInterval, () -> logProgress(false));
         receiver.start();
@@ -261,9 +285,7 @@ public final class GameTrafficSession implements AutoCloseable {
             sender.start();
             // The drop percentage is stated at INFO so a run at the default level shows whether the
             // fault is on; its per-datagram evidence is DEBUG only (#353).
-            LOG.info(
-                    "peer traffic started: one datagram per peer every {} ms, dropping {}%",
-                    cadence.toMillis(), dropPercent);
+            LOG.info("peer traffic started: {}, dropping {}%", profile.describe(), dropPercent);
         }
         LOG.info("sending peer traffic to player {} at {}", peerId, netAddress);
     }
@@ -289,12 +311,12 @@ public final class GameTrafficSession implements AutoCloseable {
     /**
      * Stops the cadence and closes the lobby socket, which ends the receive loop.
      *
-     * <p>Run by the game's shutdown sequence, on every exit path. Logs one final progress line per
-     * sender, closes the socket, then waits briefly for the receive loop to unwind so the
-     * receiver's own totals line lands before this returns rather than on a daemon thread at some
-     * arbitrary point afterwards. That matters beyond tidiness: the bootstrap stops the logging
-     * context immediately after teardown, and a Gradle test worker treats output written after its
-     * class finished as a fault of its own.
+     * <p>Run by the game's shutdown sequence, on every exit path. Closes the socket, waits briefly
+     * for the receive loop to unwind, then logs one final progress line and one summary per sender,
+     * so they read counters that no longer change, and the receiver's own totals line lands before
+     * this returns rather than on a daemon thread at some arbitrary point afterwards. That matters
+     * beyond tidiness: the bootstrap stops the logging context immediately after teardown, and a
+     * Gradle test worker treats output written after its class finished as a fault of its own.
      *
      * <p>The wait is bounded and cannot deadlock: the receive thread touches nothing guarded by
      * this session's monitor, and the socket it is blocked on has already been closed. A receiver
@@ -315,32 +337,37 @@ public final class GameTrafficSession implements AutoCloseable {
             progress.stop();
         }
         if (socket != null) {
-            logProgress(true);
+            // The socket closes first and the receive loop is waited out, so the final lines
+            // read counters no datagram can change any more.
             socket.close();
-            awaitReceiverStopped();
+            if (!awaitReceiverStopped()) {
+                LOG.warn(
+                        "receive loop still running {} ms after its socket closed; the summary"
+                                + " below may miss its last datagrams",
+                        RECEIVER_STOP_TIMEOUT.toMillis());
+            }
+            logProgress(true);
+            logSummary();
         }
     }
 
     /**
      * Waits, briefly, for the receive loop to notice the closed socket and log its totals. Returns
      * at once if the receiver never started, and gives up rather than hanging teardown.
+     *
+     * @return {@code true} if the loop has ended or never started
      */
-    private void awaitReceiverStopped() {
+    private boolean awaitReceiverStopped() {
         Thread thread = receiver == null ? null : receiver.receiveThread();
         if (thread == null) {
-            return;
+            return true;
         }
         try {
             thread.join(RECEIVER_STOP_TIMEOUT.toMillis());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return;
         }
-        if (thread.isAlive()) {
-            LOG.warn(
-                    "receive loop still running {} ms after its socket closed",
-                    RECEIVER_STOP_TIMEOUT.toMillis());
-        }
+        return !thread.isAlive();
     }
 
     /**
@@ -359,15 +386,79 @@ public final class GameTrafficSession implements AutoCloseable {
                 continue;
             }
             lastReported.put(senderId, received);
+            GameUdpReceiver.Stats stats = receiver.stats(senderId);
             LOG.info(
                     "{}",
                     progressLine(
-                            playerId,
-                            senderId,
-                            received,
-                            receiver.highestSequence(senderId),
-                            receiver.discontinuities(senderId)));
+                                    playerId,
+                                    senderId,
+                                    received,
+                                    stats.highestSequence(),
+                                    stats.discontinuities())
+                            + ", out of order "
+                            + stats.outOfOrder()
+                            + ", longest arrival gap "
+                            + stats.maxArrivalGap().toMillis()
+                            + " ms");
         }
+    }
+
+    /**
+     * Logs one {@link #summaryLine} per sender, as the session ends. Only called with the receiver
+     * bound.
+     */
+    private void logSummary() {
+        for (int senderId : receiver.senders()) {
+            LOG.info("{}", summaryLine(playerId, senderId, receiver.stats(senderId)));
+        }
+    }
+
+    /**
+     * The line this session logs per sender as it closes: what that sender's stream looked like
+     * over the whole run, as {@code key=value} pairs. Public because it is a contract, like {@link
+     * #progressLine}: a pipeline reads loss, reordering and stalls from it, and keys are only ever
+     * added at the end.
+     *
+     * <pre>{@code
+     * peer traffic summary: player=2 sender=1 received=480 highestSequence=499 lost=20
+     * lossPercent=4.0 outOfOrder=0 maxGapMs=612 stalls=1 transitAvgMs=1.3 transitMaxMs=40
+     * lastArrivalEpochMs=1765300000000
+     * }</pre>
+     *
+     * <p>{@code maxGapMs} is the longest time between two consecutive arrivals from that sender,
+     * and {@code stalls} counts arrival gaps of at least {@link GameUdpReceiver#STALL_THRESHOLD}.
+     * Those are what a player feels as a stutter, which a loss percentage hides. The transit
+     * figures subtract the sender's wall-clock timestamp from the arrival time, so they are one-way
+     * latencies only when both games read the same clock, as every game of a localhost session
+     * does; across hosts they include the clock offset. {@code lastArrivalEpochMs} is the
+     * wall-clock time of the last arrival: {@code maxGapMs} only measures a gap once the next
+     * datagram ends it, so a caller on the same host compares this with its own cutoff to see a
+     * stream that stopped and never resumed.
+     *
+     * @param playerId this game's player id
+     * @param senderId the player whose datagrams were counted
+     * @param stats what was counted from that player
+     * @return the line, without any log prefix
+     */
+    public static String summaryLine(
+            final long playerId, final long senderId, final GameUdpReceiver.Stats stats) {
+        return String.format(
+                Locale.ROOT,
+                "peer traffic summary: player=%d sender=%d received=%d highestSequence=%d lost=%d"
+                        + " lossPercent=%.1f outOfOrder=%d maxGapMs=%d stalls=%d transitAvgMs=%.1f"
+                        + " transitMaxMs=%d lastArrivalEpochMs=%d",
+                playerId,
+                senderId,
+                stats.received(),
+                stats.highestSequence(),
+                stats.lost(),
+                stats.lossPercent(),
+                stats.outOfOrder(),
+                stats.maxArrivalGap().toMillis(),
+                stats.stalls(),
+                stats.transitAvgMillis(),
+                stats.transitMaxMillis(),
+                stats.lastArrivalEpochMillis());
     }
 
     /**

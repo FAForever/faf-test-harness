@@ -281,7 +281,7 @@ public final class IceReachabilityCheck {
      * @param port the TCP port to test
      * @return why the port is busy, for the verdict line, or {@code null} if both tests passed
      */
-    private static String whyPortIsBusy(final int port) {
+    static String whyPortIsBusy(final int port) {
         try {
             // Bound and released at once: the connect below must find nothing of ours on the port.
             new ServerSocket(port).close();
