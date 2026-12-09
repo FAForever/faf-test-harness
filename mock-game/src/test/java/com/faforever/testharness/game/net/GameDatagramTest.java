@@ -28,7 +28,27 @@ final class GameDatagramTest {
     }
 
     @Test
-    void parseRejectsOversizedInput() {
-        assertThrows(IllegalArgumentException.class, () -> GameDatagram.parse(new byte[64], 64));
+    void paddedDatagramRoundTripsAndKeepsItsSize() {
+        GameDatagram original = new GameDatagram(7, 42, 1_700_000_000_000L);
+        byte[] bytes = original.toBytes(GameDatagram.MAX_BYTES);
+
+        assertEquals(GameDatagram.MAX_BYTES, bytes.length);
+        assertEquals(original, GameDatagram.parse(bytes, bytes.length));
+    }
+
+    @Test
+    void parseRejectsInputAboveTheLargestGamePacket() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> GameDatagram.parse(new byte[GameDatagram.MAX_BYTES + 1], 513));
+    }
+
+    @Test
+    void encodeRejectsSizesOutsideTheRange() {
+        GameDatagram datagram = new GameDatagram(1, 2, 3);
+        assertThrows(
+                IllegalArgumentException.class, () -> datagram.toBytes(GameDatagram.BYTES - 1));
+        assertThrows(
+                IllegalArgumentException.class, () -> datagram.toBytes(GameDatagram.MAX_BYTES + 1));
     }
 }

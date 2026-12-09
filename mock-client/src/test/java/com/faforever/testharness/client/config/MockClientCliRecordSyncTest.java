@@ -134,8 +134,11 @@ final class MockClientCliRecordSyncTest {
         // queueConfig component).
         // Both went up by one for --mock-game-crash-after-seconds (WBS-5.2), which is an ordinary
         // ungrouped option: one flag, one record component, so the gap between the two is unmoved.
-        long expectedRecordComponents = 29;
-        long expectedCliOptionsExcludingHelpers = 38;
+        // Both went up by eight for the adapter flavour (--ice-adapter-flavour,
+        // --icebreaker-api-root, --ice-adapter-access-token-file, --ice-adapter-extra-args) and
+        // the mock-game traffic shape (four --mock-game-* options), all ungrouped.
+        long expectedRecordComponents = 37;
+        long expectedCliOptionsExcludingHelpers = 46;
 
         long actualRecordComponents = MockClientConfig.class.getRecordComponents().length;
         long actualCliOptions =

@@ -171,6 +171,11 @@ public final class IceSignalRelay {
         if (!started.compareAndSet(false, true)) {
             throw new IllegalStateException("start() may only be called once");
         }
+        if (!adapter.relaysIceThroughLobby()) {
+            // faf-pioneer signals through faf-icebreaker; nothing of it travels through the lobby.
+            LOG.debug("adapter signals on its own; not relaying ICE messages through the lobby");
+            return;
+        }
         adapter.registerNotification("onIceMsg", this::forwardToLobby);
         lobby.registerHandler("IceMsg", this::forwardToAdapter);
     }

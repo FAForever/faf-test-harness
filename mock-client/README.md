@@ -7,7 +7,7 @@ do not require a real game install or a human at the keyboard.
 
 ## Subcommands
 
-Mock Client is a Picocli command tree: a root `mock-client` command plus five
+Mock Client is a Picocli command tree: a root `mock-client` command plus six
 subcommands that dispatch to the matching component.
 
 | Subcommand    | Purpose                                                                            | Needs a FAF account |
@@ -17,6 +17,7 @@ subcommands that dispatch to the matching component.
 | `launch-game` | Spawn `mock-game` only and forward its output through the harness logger.          | no |
 | `ice-smoke`   | Bring up the adapter, verify its JSON-RPC and GPGNet endpoints are serving, tear it down. | no |
 | `session`     | Run a host and joiners through the live lobby to a full peer mesh with two-way game traffic, then tear everything down. | yes, one per peer |
+| `pair`        | Two adapters and two games on this machine, connected with no lobby: the harness plays the lobby. Reports each direction's loss, reordering and longest gap between arrivals. | no |
 
 `run` (WBS-3.1.1.4) connects to the lobby, runs the auth handshake
 (`ask_session → session → auth → welcome`), hydrates the welcome state, logs the
@@ -115,19 +116,44 @@ only if the survivors play on, which takes a few minutes. See
 for the rules and the verdict. The run logs each faulted peer's values as
 `session: faults on <label>: ...`.
 
+`pair` runs two players on this machine with no lobby: the harness plays the lobby
+server's part, telling one game to host and the other to join, and for the Java adapter
+relaying their ICE candidates. It passes (exit `0`, `pair: PASS ...`) once both adapters
+report each other connected and both games receive each other's traffic, then lets the
+traffic run `--duration-seconds` (default 20) longer, stops the games, and logs each
+game's `peer traffic summary` line (mock-game's README says what its keys mean). With
+`--max-arrival-gap-ms=<ms>` it fails (`pair: FAIL stutter: ...`, exit `70`) when either
+game went longer than that without data from the other, which is how a stutter shows.
+Any other failure is `pair: FAIL <stage>: <detail>` with stage `launch`, `lobby`,
+`connected` or `traffic`, also exit `70`. `--player-ids` (default `1,2`) are the two
+players, host first, and `--timeout-seconds` (default 90) bounds the connection and the
+first traffic. The `--mock-game-*` traffic and fault options apply to both games, so
+
+```bash
+java -jar mock-client-<version>-all.jar \
+  --ice-adapter-binary-path=faf-ice-adapter.jar --mock-game-binary-path=mock-game-<version>-all.jar \
+  --mock-game-packet-bytes=512 --mock-game-send-interval-ms=20 \
+  --mock-game-burst-size=10 --mock-game-burst-interval-ms=500 \
+  pair --duration-seconds=60 --max-arrival-gap-ms=250
+```
+
+drives the Java adapter with FA-sized packets in bursts for a minute and fails on any
+quarter-second hitch. For faf-pioneer, see [The faf-pioneer flavour](#the-faf-pioneer-flavour).
+
 Invocation shape:
 
 ```text
 mock-client [global flags] <subcommand> [subcommand flags]
 ```
 
-Global flags (`--config`, `--help`, `--version`, plus the 38 config options)
+Global flags (`--config`, `--help`, `--version`, plus the 46 config options)
 are declared on the root and apply to every subcommand. Each
 subcommand also accepts its own `--help`. `launch-ice` and `launch-game`
 additionally take a subcommand-local `--duration-seconds` flag, `ice-smoke`
 a `--timeout-seconds` flag, and `session` `--peers`, `--peer-refresh-token-file`,
 `--peer-access-token-file`, `--fault-peer`, `--crash-peer` and the three
-`--peer-*` fault lists.
+`--peer-*` fault lists, and `pair` `--player-ids`, `--peer-ice-adapter-access-token-file`,
+`--timeout-seconds`, `--duration-seconds` and `--max-arrival-gap-ms`.
 
 `--version` prints `mock-client <version>`, where the version is read from the
 jar manifest, so a release jar reports the version it was released as. Every
@@ -138,9 +164,9 @@ is no manifest, and it prints `mock-client (development build)` instead.
 
 | Code | Constant          | When                                                                             |
 |------|-------------------|----------------------------------------------------------------------------------|
-| `0`  | `OK`              | Successful run; `--help` and `--version`. For `ice-smoke`: the adapter is reachable. For `session`: a full mesh and two-way game traffic between every pair, every peer's own log showing the path its role takes, with no adapter or game left running, and with `--crash-peer` also that joiner's game crashing after launch, the loss reported by every survivor that offered on its link to it, and at three peers or more the survivors' traffic still advancing. |
-| `2`  | `USAGE`           | Bad invocation: invalid args, missing required options, unknown subcommand, no subcommand, unreadable config file, malformed JSON, bad URI, bad port. For `session`, also a `--peers` outside 2 to 26, no peer credential files or both channels at one layer, fewer credential files than peers, two peers on one file or (on access tokens) one account, a refresh-token path that is not a regular file, an unreadable or empty file, a missing binary, a `--log-level` above INFO, `INSTANCE_NAME` set, or a fault option that does not say one thing clearly (a `--peer-*` fault list of the wrong length or out of range, a list given with its root flag, a `--fault-peer` naming no peer or no set fault, a `--crash-peer` on the host or beside another crash), all refused before any process starts. |
-| `70` | `RUNTIME`         | A runtime failure after a subcommand started, e.g. `run` had no usable refresh-token file, the lobby session failed (a login the lobby ended before `welcome`, a lobby connection that dropped or sent nothing for 100 s, or a command of its own the lobby answered with `invalid`), its ICE adapter or game never came up (a `game_launch` frame it could not read or use, a binary that could not be started, an adapter that exited or never accepted its JSON-RPC connection, one that refused a setup call, or an unexpected exception on the way up; logged as `the ICE adapter or game never came up`, after a line naming the cause), or its session failed after they came up (a `HostGame`, `JoinGame` or `ConnectToPeer` frame it could not read, a `DisconnectFromPeer` one before the game started, an adapter that answered a host, join or peer-connect call with an error or not within 5 s, a match the server cancelled after `game_launch` and before the game started, an ICE adapter still running once the session ended although its JSON-RPC link had closed from its side, such as one whose stream stopped parsing (`ICE adapter JSON-RPC link dropped while the adapter kept running`), or an unexpected exception in the host, join or peer-connect step; logged as `the session failed after its ICE adapter and game came up`, after a line naming the cause), `launch-ice` / `launch-game` could not find/start its binary, the child exited before its run window, `launch-ice` could not attach a JSON-RPC peer to the adapter it started (WBS-3.1.6.3), `ice-smoke` returned any verdict other than reachable, or a `session` checkpoint failed (including no two-way game traffic) or a subprocess survived its teardown. Also any exception that escapes a subcommand uncaught. |
+| `0`  | `OK`              | Successful run; `--help` and `--version`. For `pair`: both adapters reported each other connected, both games received each other's traffic, and no direction went longer than `--max-arrival-gap-ms` without data. For `ice-smoke`: the adapter is reachable. For `session`: a full mesh and two-way game traffic between every pair, every peer's own log showing the path its role takes, with no adapter or game left running, and with `--crash-peer` also that joiner's game crashing after launch, the loss reported by every survivor that offered on its link to it, and at three peers or more the survivors' traffic still advancing. |
+| `2`  | `USAGE`           | Bad invocation: invalid args, missing required options, unknown subcommand, no subcommand, unreadable config file, malformed JSON, bad URI, bad port. For `session`, also a `--peers` outside 2 to 26, no peer credential files or both channels at one layer, fewer credential files than peers, two peers on one file or (on access tokens) one account, a refresh-token path that is not a regular file, an unreadable or empty file, a missing binary, a `--log-level` above INFO, `INSTANCE_NAME` set, or a fault option that does not say one thing clearly (a `--peer-*` fault list of the wrong length or out of range, a list given with its root flag, a `--fault-peer` naming no peer or no set fault, a `--crash-peer` on the host or beside another crash), all refused before any process starts. With `--ice-adapter-flavour=pioneer`, also an unknown flavour, no `--icebreaker-api-root`, and for `ice-smoke`, `launch-ice` and `pair` no access token file or no positive `--ice-adapter-game-id`. For `pair`, also `--player-ids` that are not two different positive ids, or, on pioneer, not two token files. |
+| `70` | `RUNTIME`         | A runtime failure after a subcommand started, including a `pair` that logged `pair: FAIL <stage>: ...`, e.g. `run` had no usable refresh-token file, the lobby session failed (a login the lobby ended before `welcome`, a lobby connection that dropped or sent nothing for 100 s, or a command of its own the lobby answered with `invalid`), its ICE adapter or game never came up (a `game_launch` frame it could not read or use, a binary that could not be started, an adapter that exited or never accepted its JSON-RPC connection, one that refused a setup call, or an unexpected exception on the way up; logged as `the ICE adapter or game never came up`, after a line naming the cause), or its session failed after they came up (a `HostGame`, `JoinGame` or `ConnectToPeer` frame it could not read, a `DisconnectFromPeer` one before the game started, an adapter that answered a host, join or peer-connect call with an error or not within 5 s, a match the server cancelled after `game_launch` and before the game started, an ICE adapter still running once the session ended although its JSON-RPC link had closed from its side, such as one whose stream stopped parsing (`ICE adapter JSON-RPC link dropped while the adapter kept running`), or an unexpected exception in the host, join or peer-connect step; logged as `the session failed after its ICE adapter and game came up`, after a line naming the cause), `launch-ice` / `launch-game` could not find/start its binary, the child exited before its run window, `launch-ice` could not attach a JSON-RPC peer to the adapter it started (WBS-3.1.6.3), `ice-smoke` returned any verdict other than reachable, or a `session` checkpoint failed (including no two-way game traffic) or a subprocess survived its teardown. Also any exception that escapes a subcommand uncaught. |
 | `71` | `GAME_CRASHED`    | `run` only: the session ran, but the game process died unaccounted for: a non-zero exit with no `GameEnded` frame observed and no harness-initiated teardown, the same condition that logs `mock-game exited abnormally`. Covers a game process that exited before its match as well as one that died mid-match (a game binary that could not be started at all is `70`, but on a Linux host where the harness launches through `setpriv`, an executable file that still cannot run, such as a script whose interpreter is missing, lands here), but not mock-game's own `69` (`ADAPTER_LOST`), which is logged as a lost adapter link and leaves this code alone; the adapter's own death is `72` below. Before this existed, such a run exited `0`. |
 | `72` | `ADAPTER_LOST`    | `run` only: the session ran, but the ICE adapter process exited non-zero while it was live, outside harness teardown, the same condition that logs `ICE adapter exited abnormally`. Keyed on the adapter's own exit rather than on the game reporting a lost link, and decided before the run's terminal state is observable: when the adapter's death is what ends the session, and when something the death caused ends it first (an adapter RPC call failing in flight, or the game's own exit being processed first), which teardown catches by finding the adapter dead before it stops it. An adapter that was up and then died, not one that never came up: a failed launch ends the session through a failed transition instead, and an adapter rejecting an argument exits `0` while doing so, so that case is `70`. A clean adapter quit (exit `0`) and a teardown-initiated exit are not this. Before this existed, such a run exited `0`. |
 
@@ -303,6 +329,14 @@ fields. None of the lobby or OAuth rows applies to any of them.
 | `playerLogin` | `FAF_MOCK_CLIENT_PLAYER_LOGIN` | `--player-login` | `mock-client` | no | Player login passed to `faf-ice-adapter` as `--login` and to `mock-game` as `--player-login`; used by the `launch-ice` / `launch-game` / `ice-smoke` diagnostics (a full `run` uses the lobby identity). |
 | `iceRelayDelayMs` | `FAF_MOCK_CLIENT_ICE_RELAY_DELAY_MS` | `--ice-relay-delay-ms` | `0` | no | Milliseconds to delay every relayed ICE candidate, both directions, for fault injection (WBS 5.1). `0` relays inline. Delays signalling only, never drops or reorders. See [Fault injection](../documentation/operations/harness-runbook.md#10-fault-injection-wbs-51-52). |
 | `mockGameUdpDropPercent` | `FAF_MOCK_CLIENT_MOCK_GAME_UDP_DROP_PERCENT` | `--mock-game-udp-drop-percent` | `0` | no | Percentage of outbound peer datagrams the launched mock-game suppresses — the lossy-link half of the same fault injection (WBS 5.1). Passed through as mock-game's `--udp-drop-percent`, and emitted only when non-zero. Drawn independently per peer per round; dropped datagrams still consume their sequence number, so the receiver sees gaps. |
+| `iceAdapterFlavour` | `FAF_MOCK_CLIENT_ICE_ADAPTER_FLAVOUR` | `--ice-adapter-flavour` | `java` | no | Which adapter `iceAdapterBinaryPath` is: `java` (faf-ice-adapter, driven over JSON-RPC) or `pioneer` (faf-pioneer, driven over the GPGNet connection it opens to the client). See [The faf-pioneer flavour](#the-faf-pioneer-flavour). |
+| `icebreakerApiRoot` | `FAF_MOCK_CLIENT_ICEBREAKER_API_ROOT` | `--icebreaker-api-root` | — | pioneer only | faf-icebreaker API root pioneer signals through, its `--api-root`, e.g. `https://api.faforever.xyz/ice` for the test environment. The harness has no default, so it never reaches pioneer's own default, production. |
+| `iceAdapterAccessTokenFile` | `FAF_MOCK_CLIENT_ICE_ADAPTER_ACCESS_TOKEN_FILE` | `--ice-adapter-access-token-file` | — | pioneer diagnostics | File holding the access token pioneer exchanges for an icebreaker session (its `--access-token`). `ice-smoke` and `launch-ice` need it; `run` uses it instead of its lobby token when set; `session` ignores it, since every peer uses its own lobby token. |
+| `iceAdapterExtraArgs` | `FAF_MOCK_CLIENT_ICE_ADAPTER_EXTRA_ARGS` | `--ice-adapter-extra-args` | — | no | Arguments appended to either adapter's command line, separated by whitespace. Write it with `=`, e.g. `--ice-adapter-extra-args=--force-turn-relay`. |
+| `mockGameSendIntervalMs` | `FAF_MOCK_CLIENT_MOCK_GAME_SEND_INTERVAL_MS` | `--mock-game-send-interval-ms` | `100` | no | Milliseconds between the launched mock-game's peer-traffic rounds, passed as its `--send-interval-ms` when not `100`. |
+| `mockGamePacketBytes` | `FAF_MOCK_CLIENT_MOCK_GAME_PACKET_BYTES` | `--mock-game-packet-bytes` | `20` | no | Size of its peer datagrams, `20` to `512`, passed as its `--packet-bytes` when not `20`. |
+| `mockGameBurstSize` | `FAF_MOCK_CLIENT_MOCK_GAME_BURST_SIZE` | `--mock-game-burst-size` | `0` | no | Extra datagrams per peer it sends back to back every burst interval, passed with the interval as `--burst-size` and `--burst-interval-ms` when positive. |
+| `mockGameBurstIntervalMs` | `FAF_MOCK_CLIENT_MOCK_GAME_BURST_INTERVAL_MS` | `--mock-game-burst-interval-ms` | `1000` | no | Milliseconds between its bursts. |
 | `mockGameCrashAfterSeconds` | `FAF_MOCK_CLIENT_MOCK_GAME_CRASH_AFTER_SECONDS` | `--mock-game-crash-after-seconds` | `-1` | no | Seconds after the launched `mock-game` enters a session before it halts without a shutdown, simulating a game crash (WBS 5.2). Negative never crashes; `0` crashes as soon as the game has a session to lose. Passed through as `--crash-after-seconds`, and only when set. See [Fault injection](../documentation/operations/harness-runbook.md#10-fault-injection-wbs-51-52). |
 
 ¹ **Exactly one of the two credential channels is required.** Configuring both
@@ -614,6 +648,63 @@ wired to each other. What it does not prove: ICE negotiation, lobby connectivity
 or anything about `mock-game` — those need a full session (`run`) or the
 lifecycle tests.
 
+### The faf-pioneer flavour
+
+`--ice-adapter-flavour=pioneer` points every command at
+[faf-pioneer](https://github.com/FAForever/faf-pioneer) instead of the Java adapter.
+Pioneer is reached differently, and the harness does what downlords-faf-client's
+`pioneer` branch does:
+
+| | Java adapter (`java`, default) | faf-pioneer (`pioneer`) |
+| :--- | :--- | :--- |
+| Client to adapter | The client connects to the adapter's JSON-RPC port, `--ice-adapter-rpc-port`. | The client listens on `--ice-adapter-rpc-port`, passed as pioneer's `--gpgnet-client-port`, and pioneer connects to it. Pioneer exits when that connection closes. |
+| Lobby's game commands | RPC calls: `hostGame`, `joinGame`, `connectToPeer`, `disconnectFromPeer`. | GPGNet frames over that connection: `HostGame`, `JoinGame`, `ConnectToPeer`, `DisconnectFromPeer`, with the address `127.0.0.1:0`, which pioneer replaces with its own proxy. |
+| `GameState Idle` | The adapter answers it with `CreateLobby`. | The client answers it with `CreateLobby` (port `0`, which pioneer replaces with its UDP port). |
+| ICE signalling | Through the lobby's `ice_msg`, relayed by the client, so `--ice-relay-delay-ms` applies. | Through faf-icebreaker at `--icebreaker-api-root`, which pioneer reaches itself with the access token. `--ice-relay-delay-ms` does not apply. |
+| "Peer connected" | The `onConnected` RPC notification. | Pioneer's `peer.state` lifecycle log line with `state: Connected` (faf-pioneer `docs/observability.md`), read from its stdout. |
+| Token | None. | `--access-token`: the lobby token in a lobby session, `--ice-adapter-access-token-file` otherwise. The launch line logs it as `<redacted>`. |
+| Ports and telemetry | `--ice-adapter-lobby-port`, `--telemetry-server`. | Neither: pioneer picks its own UDP port and has no telemetry. |
+
+Everything above the adapter reads the same in both flavours: the harness turns
+pioneer's frames and log lines into the notifications it reads from the Java
+adapter, so `session`'s verdict (every adapter reports every other peer
+connected, every game receives every other game's traffic) and its log lines are
+flavour-independent. `session` with `--crash-peer` is the exception: it expects a
+loss to be reported by the survivors the lobby made offerers, and pioneer chooses
+its offerer itself, so that check is not reliable on pioneer yet.
+
+Without a lobby, every pioneer needs a token for the game it is launched for, whose
+`sub` is its player id, from an icebreaker that accepts it. A faf-icebreaker in its
+`dev` profile (faf-pioneer's `it/compose.yaml` starts one on port 18080) accepts
+tokens signed with its published dev key; faf-pioneer's `it/token.go` shows the
+claims. With one:
+
+```bash
+# Is pioneer reachable: launch it, see it reach the icebreaker and connect back,
+# and send a GameState Idle / CreateLobby round trip through it.
+java -jar mock-client-<version>-all.jar --ice-adapter-flavour=pioneer \
+  --ice-adapter-binary-path=./faf-pioneer --icebreaker-api-root=http://127.0.0.1:18080 \
+  --ice-adapter-access-token-file=token-101.txt --ice-adapter-game-id=4242 \
+  --player-id-override=101 ice-smoke
+
+# Two pioneers, two games, no lobby.
+java -jar mock-client-<version>-all.jar --ice-adapter-flavour=pioneer \
+  --ice-adapter-binary-path=./faf-pioneer --mock-game-binary-path=mock-game-<version>-all.jar \
+  --icebreaker-api-root=http://127.0.0.1:18080 --ice-adapter-game-id=4242 \
+  pair --player-ids=101,102 \
+    --peer-ice-adapter-access-token-file=token-101.txt,token-102.txt
+```
+
+`launch-ice` holds pioneer up with the client's GPGNet server attached, so a
+`launch-game` against `--ice-adapter-gpg-net-port` completes the handshake as it
+does on the Java adapter. Pioneer exits once that game disconnects, by design, and
+`launch-ice` then exits `0` rather than reporting an early exit.
+
+`ice-smoke` on pioneer reports the Java adapter's verdicts: `RPC_UNREACHABLE` means
+pioneer never connected to the client, which it does only once the icebreaker gave
+it a session, and `ADAPTER_EXITED` usually means the icebreaker refused the token
+(pioneer's last log lines, captured above the verdict, say which).
+
 ### Environment variables only
 
 ```bash
@@ -795,7 +886,8 @@ exchange test (WBS-4.3.2) asserts on:
 
 | Line | Meaning |
 |---|---|
-| `player <receiver> peer traffic from player <sender>: <n> datagrams, highest sequence <seq>, gaps <g>` | The game belonging to `<receiver>` has decoded `<n>` datagrams sent by `<sender>`, whose highest sequence number so far is `<seq>`, with `<g>` forward gaps. |
+| `player <receiver> peer traffic from player <sender>: <n> datagrams, highest sequence <seq>, gaps <g>, out of order <o>, longest arrival gap <ms> ms` | The game belonging to `<receiver>` has decoded `<n>` datagrams sent by `<sender>`, whose highest sequence number so far is `<seq>`, with `<g>` forward gaps, `<o>` late or duplicated arrivals, and at most `<ms>` between two consecutive arrivals. The last two clauses are newer; a parser matching the line's start is unaffected. |
+| `peer traffic summary: player=<receiver> sender=<sender> received=... lost=... maxGapMs=... stalls=...` | Logged once per sender as the game ends: the whole run's loss, reordering, longest gap and stalls. The keys are listed in [mock-game's README](../mock-game/README.md#the-log-lines-to-assert-on). |
 
 Both ids are on the line, so one record proves one direction without inferring
 who logged it — which is what keeps it usable past two peers. It is emitted only

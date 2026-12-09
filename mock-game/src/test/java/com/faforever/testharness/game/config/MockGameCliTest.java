@@ -3,6 +3,7 @@ package com.faforever.testharness.game.config;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.faforever.testharness.game.net.TrafficProfile;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -194,6 +195,52 @@ final class MockGameCliTest {
         String[] args = withExtra(VALID_ARGS, "--udp-drop-percent", percent);
 
         assertEquals(Integer.parseInt(percent), MockGameCli.parse(args).udpDropPercent());
+    }
+
+    /** Without the traffic options a run sends what it always sent. */
+    @Test
+    void trafficDefaultsToTheSteadyTrickleTheGameAlwaysSent() {
+        assertEquals(TrafficProfile.DEFAULT, MockGameCli.parse(VALID_ARGS).trafficProfile());
+    }
+
+    @Test
+    void trafficOptionsReachTheProfile() {
+        String[] args =
+                withExtra(
+                        VALID_ARGS,
+                        "--send-interval-ms",
+                        "33",
+                        "--packet-bytes",
+                        "512",
+                        "--burst-size",
+                        "8",
+                        "--burst-interval-ms",
+                        "250");
+
+        assertEquals(
+                new TrafficProfile(Duration.ofMillis(33), 512, 8, Duration.ofMillis(250)),
+                MockGameCli.parse(args).trafficProfile());
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "--send-interval-ms=0",
+                "--packet-bytes=19",
+                "--packet-bytes=513",
+                "--burst-size=-1",
+            })
+    void outOfRangeTrafficOptionFailsTheParse(final String option) {
+        String[] args = withExtra(VALID_ARGS, option);
+
+        assertThrows(ParameterException.class, () -> MockGameCli.parse(args));
+    }
+
+    @Test
+    void burstsNeedAPositiveInterval() {
+        String[] args = withExtra(VALID_ARGS, "--burst-size=2", "--burst-interval-ms=0");
+
+        assertThrows(ParameterException.class, () -> MockGameCli.parse(args));
     }
 
     /**

@@ -52,6 +52,9 @@ all.
 | Game crash | [`--crash-after-seconds`](documentation/operations/harness-runbook.md#10-fault-injection-wbs-51-52), or `--mock-game-crash-after-seconds` to inject it through `launch-game` or `session` | no |
 | Faults on chosen peers only | [`session --fault-peer`](documentation/operations/harness-runbook.md#faults-on-one-peer-of-a-session-wbs-512-521), or one value per peer with the three `--peer-*` fault lists | one per peer |
 | A joiner's game crashing after the match launches, with the loss reported and the rest playing on | [`session --crash-peer`](documentation/operations/harness-runbook.md#faults-on-one-peer-of-a-session-wbs-512-521) | one per peer |
+| Two adapters and two games on one machine, no lobby: connection, traffic, and the longest gap between arrivals | [`pair`](mock-client/README.md#subcommands), with `--max-arrival-gap-ms` to fail on a stutter | no |
+| FA-like traffic: datagram size up to 512 bytes, send interval, bursts | [`--mock-game-packet-bytes`, `--mock-game-send-interval-ms`, `--mock-game-burst-size`](mock-client/README.md#field-reference), or mock-game's own flags | no |
+| The Go adapter, faf-pioneer, instead of the Java one, on every command above | [`--ice-adapter-flavour=pioneer`](mock-client/README.md#the-faf-pioneer-flavour), with `--icebreaker-api-root` | a faf-icebreaker that accepts the tokens |
 | Token-file login, refresh or pre-signed access | [`run --oauth-refresh-token-file`, `--oauth-access-token-file`](documentation/operations/harness-runbook.md#3-credentials) | yes |
 
 To localise a failure rather than choose a capability, use

@@ -1,9 +1,11 @@
 package com.faforever.testharness.client.cli;
 
+import com.faforever.testharness.client.config.IceAdapterFlavour;
 import com.faforever.testharness.client.config.IceAdapterSettings;
 import com.faforever.testharness.client.config.MockClientCli;
 import com.faforever.testharness.client.config.VersionProvider;
 import com.faforever.testharness.client.process.IceReachabilityCheck;
+import com.faforever.testharness.client.process.PioneerReachabilityCheck;
 import com.faforever.testharness.shared.logging.LoggingSetup;
 import java.time.Duration;
 import java.util.concurrent.Callable;
@@ -33,7 +35,8 @@ import picocli.CommandLine.Spec;
  * consumer with no account is not asked to invent OAuth values for fields nothing here reads.
  *
  * <p>The mechanism, the phase-by-phase proof, and the ordering constraints live in {@link
- * IceReachabilityCheck}; this class is the CLI shell around it: flags in, exit code out.
+ * IceReachabilityCheck}, and for {@code --ice-adapter-flavour=pioneer} in {@link
+ * PioneerReachabilityCheck}; this class is the CLI shell around them: flags in, exit code out.
  *
  * <p>Exit codes: {@link ExitCodes#OK} when the adapter is reachable; {@link ExitCodes#RUNTIME} for
  * every negative verdict (binary missing, ports busy, adapter dead, either endpoint not serving);
@@ -107,8 +110,11 @@ public final class IceSmokeCommand implements Callable<Integer> {
         LoggingSetup.configure(MockClientCli.COMPONENT_NAME);
         Logger log = LoggerFactory.getLogger(IceSmokeCommand.class);
 
+        Duration budget = Duration.ofSeconds(timeoutSeconds);
         IceReachabilityCheck.Result result =
-                new IceReachabilityCheck(settings, Duration.ofSeconds(timeoutSeconds)).run();
+                settings.flavour() == IceAdapterFlavour.PIONEER
+                        ? new PioneerReachabilityCheck(settings, budget).run()
+                        : new IceReachabilityCheck(settings, budget).run();
         if (result.reachable()) {
             log.info("ice-smoke: PASS - {}", result.detail());
             return ExitCodes.OK;

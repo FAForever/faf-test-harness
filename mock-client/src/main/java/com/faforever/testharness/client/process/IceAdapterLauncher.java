@@ -1,7 +1,11 @@
 package com.faforever.testharness.client.process;
 
+import com.faforever.testharness.client.config.IceAdapterFlavour;
 import com.faforever.testharness.client.config.IceAdapterSettings;
 import com.faforever.testharness.client.config.MockClientConfig;
+import com.faforever.testharness.client.ice.IceAdapterConnection;
+import com.faforever.testharness.client.lobby.RememberingTokenSource;
+import com.faforever.testharness.client.lobby.TokenSource;
 import com.faforever.testharness.shared.logging.InstanceLabel;
 import com.faforever.testharness.shared.logging.LoggingSetup;
 import com.faforever.testharness.shared.process.SubprocessManager;
@@ -11,7 +15,11 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -63,6 +71,27 @@ import org.slf4j.LoggerFactory;
  * #LOG_DIR} are fixed, so concurrent harness instances share them — the contents are identical, so
  * the shared write is benign; per-session isolation is future work (spec §2.4).
  *
+ * <p><b>faf-pioneer.</b> With {@link IceAdapterFlavour#PIONEER} the same launcher starts pioneer
+ * instead, with the command line downlords-faf-client's pioneer branch builds ({@code
+ * IceAdapter.buildCommand}):
+ *
+ * <pre>{@code
+ * <binary> --user-id <id> --user-name <login> --game-id <uid> --gpgnet-port <gpgnet>
+ *          --gpgnet-client-port <rpc> --api-root <icebreaker> --access-token <token>
+ *          --log-level <0|-1> --log-path <LOG_DIR>
+ * }</pre>
+ *
+ * <p>{@code --gpgnet-client-port} is where the client's GPGNet server listens, which is the
+ * harness's {@code --ice-adapter-rpc-port}: the port of the client's control channel to the adapter
+ * in either flavour. Pioneer picks its own UDP port for the game, so {@code
+ * --ice-adapter-lobby-port} does not reach it, and it has no telemetry flag. The access token comes
+ * from {@code --ice-adapter-access-token-file} when set, and otherwise from {@link
+ * #useAccessToken}, which a lobby session points at its own lobby token. It is passed on the
+ * command line because that is the only way pioneer takes it, so it is visible in the process table
+ * like the real client's; the launch line this class logs redacts it.
+ *
+ * <p>{@link IceAdapterSettings#extraArgs()} are appended to either command line.
+ *
  * <p>Not thread-safe; a launcher is expected to be used by a single caller for a single launch.
  */
 public class IceAdapterLauncher {
@@ -82,10 +111,19 @@ public class IceAdapterLauncher {
      */
     static final String TELEMETRY_SERVER = "wss://ice-telemetry.faforever.xyz";
 
+    /** What the launch line shows in place of an access token. */
+    static final String REDACTED = "<redacted>";
+
     /**
      * Diagnostic logger for the launcher itself; adapter output is tagged {@link #COMPONENT_TAG}.
      */
     private static final Logger LOG = LoggerFactory.getLogger(IceAdapterLauncher.class);
+
+    /** pioneer's {@code --log-level} for {@code TRACE} and {@code DEBUG}: its trace level. */
+    private static final String PIONEER_TRACE = "-1";
+
+    /** pioneer's {@code --log-level} for everything else: its info level. */
+    private static final String PIONEER_INFO = "0";
 
     /** Grace between SIGTERM and SIGKILL for the adapter (spec §5.3). */
     private static final Duration TERMINATE_GRACE = Duration.ofSeconds(5);
@@ -129,6 +167,12 @@ public class IceAdapterLauncher {
      */
     private final InstanceLabel label;
 
+    /** Receives every line of the adapter's output; see {@link #observeOutput}. */
+    private Consumer<String> outputObserver = line -> {};
+
+    /** Supplies the access token when no token file is configured; see {@link #useAccessToken}. */
+    private Supplier<Optional<String>> accessToken = Optional::empty;
+
     /**
      * Creates a launcher bound to {@code config}. The session path: everything the launcher needs
      * is narrowed out of the full configuration by {@link
@@ -150,6 +194,65 @@ public class IceAdapterLauncher {
     public IceAdapterLauncher(final IceAdapterSettings settings) {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.label = InstanceLabel.capture();
+    }
+
+    /**
+     * Hands every line the adapter writes to {@code observer} as well as to the log. An adapter
+     * that reports through its output, as faf-pioneer does, is read this way ({@link
+     * com.faforever.testharness.client.ice.IceAdapterConnection#acceptAdapterOutput}). Set it
+     * before {@link #start}.
+     *
+     * @param observer called on the output reader threads with each raw line; must not block
+     */
+    public void observeOutput(final Consumer<String> observer) {
+        this.outputObserver = Objects.requireNonNull(observer, "observer");
+    }
+
+    /**
+     * Wraps a lobby session's token source so that a pioneer launch is given the token the lobby
+     * accepted, as the real client gives faf-pioneer its own lobby token. For the Java adapter the
+     * token is never read.
+     *
+     * @param source the session's token source
+     * @return the source to hand the session instead
+     */
+    public TokenSource sharingToken(final TokenSource source) {
+        RememberingTokenSource remembering = new RememberingTokenSource(source);
+        useAccessToken(remembering::last);
+        return remembering;
+    }
+
+    /**
+     * Where a pioneer launch takes its access token from when {@code
+     * --ice-adapter-access-token-file} is not set: a lobby session's own token. Read at {@link
+     * #start}.
+     *
+     * @param token supplies the token, or empty when there is none
+     */
+    public void useAccessToken(final Supplier<Optional<String>> token) {
+        this.accessToken = Objects.requireNonNull(token, "token");
+    }
+
+    /**
+     * Launches the adapter under {@code identity} with {@code link} ready for it: an adapter that
+     * dials the client (faf-pioneer) needs the client listening before it starts, and reports
+     * through its output. For the Java adapter both are no-ops.
+     *
+     * @param identity the session identity to launch under
+     * @param link the client's link to this adapter, not yet connected
+     * @return the manager wrapping the started adapter process
+     * @throws IceAdapterLaunchException if the link cannot be made ready, or the launch fails as
+     *     {@link #start(LaunchIdentity)} does
+     */
+    public SubprocessManager start(final LaunchIdentity identity, final IceAdapterConnection link)
+            throws IceAdapterLaunchException {
+        try {
+            link.prepareForLaunch(identity.playerId(), identity.login());
+        } catch (IOException e) {
+            throw new IceAdapterLaunchException(e.getMessage(), e);
+        }
+        observeOutput(link::acceptAdapterOutput);
+        return start(identity);
     }
 
     /**
@@ -184,7 +287,10 @@ public class IceAdapterLauncher {
      */
     public SubprocessManager start(final LaunchIdentity identity) throws IceAdapterLaunchException {
         Path binary = resolveBinary();
-        List<String> argv = buildArgv(binary, identity);
+        boolean pioneer = settings.flavour() == IceAdapterFlavour.PIONEER;
+        String token = pioneer ? resolveAccessToken() : null;
+        List<String> argv =
+                pioneer ? buildPioneerArgv(binary, identity, token) : buildArgv(binary, identity);
 
         ProcessBuilder pb = new ProcessBuilder(argv);
         // Spec §2.3: per-child LOG_DIR, and LOG_LEVEL set from the harness config, overwriting
@@ -199,9 +305,10 @@ public class IceAdapterLauncher {
             writeHeadlessLogbackConfig();
         }
 
-        LOG.info("Launching ICE adapter: {}", String.join(" ", argv));
+        LOG.info("Launching ICE adapter: {}", String.join(" ", redacted(argv)));
         try (InstanceLabel.Scope ignored = label.apply()) {
-            SubprocessManager manager = SubprocessManager.start(pb, COMPONENT_TAG, TERMINATE_GRACE);
+            SubprocessManager manager =
+                    SubprocessManager.start(pb, COMPONENT_TAG, TERMINATE_GRACE, outputObserver);
             LOG.info("ICE adapter started, pid={}", manager.pid());
             return manager;
         } catch (IOException e) {
@@ -245,7 +352,7 @@ public class IceAdapterLauncher {
      *
      * @return the config-derived launch identity
      */
-    LaunchIdentity configIdentity() {
+    public LaunchIdentity configIdentity() {
         return LaunchIdentity.fromSettings(settings, DEFAULT_PLAYER_ID);
     }
 
@@ -294,7 +401,104 @@ public class IceAdapterLauncher {
         argv.add(Integer.toString(settings.lobbyPort()));
         argv.add("--telemetry-server");
         argv.add(TELEMETRY_SERVER);
+        argv.addAll(settings.extraArgs());
         return argv;
+    }
+
+    /**
+     * Builds faf-pioneer's argument list, as downlords-faf-client's pioneer branch does.
+     *
+     * @param binary the resolved adapter binary path
+     * @param identity the identity the adapter is launched under
+     * @param token the access token pioneer exchanges for an icebreaker session
+     * @return the argv list, ready to hand to {@link ProcessBuilder}
+     * @throws IceAdapterLaunchException if no icebreaker API root is configured
+     */
+    List<String> buildPioneerArgv(
+            final Path binary, final LaunchIdentity identity, final String token)
+            throws IceAdapterLaunchException {
+        String apiRoot =
+                settings.icebreakerApiRoot()
+                        .map(Object::toString)
+                        .orElseThrow(
+                                () ->
+                                        new IceAdapterLaunchException(
+                                                "faf-pioneer needs --icebreaker-api-root"));
+        List<String> argv = new ArrayList<>(BinaryLaunchCommand.commandPrefix(binary));
+        argv.add("--user-id");
+        argv.add(Integer.toString(identity.playerId()));
+        argv.add("--user-name");
+        argv.add(identity.login());
+        argv.add("--game-id");
+        argv.add(Integer.toString(identity.gameUid()));
+        argv.add("--gpgnet-port");
+        argv.add(Integer.toString(settings.gpgNetPort()));
+        argv.add("--gpgnet-client-port");
+        argv.add(Integer.toString(settings.rpcPort()));
+        argv.add("--api-root");
+        argv.add(apiRoot);
+        argv.add("--access-token");
+        argv.add(token);
+        argv.add("--log-level");
+        String level = settings.logLevel().toUpperCase(Locale.ROOT);
+        argv.add(level.equals("TRACE") || level.equals("DEBUG") ? PIONEER_TRACE : PIONEER_INFO);
+        argv.add("--log-path");
+        argv.add(LOG_DIR.toAbsolutePath().toString());
+        argv.addAll(settings.extraArgs());
+        return argv;
+    }
+
+    /**
+     * The access token a pioneer launch is given: the configured file's content, or the token a
+     * lobby session handed over.
+     *
+     * @return the token
+     * @throws IceAdapterLaunchException if neither is available, or the file cannot be read
+     */
+    private String resolveAccessToken() throws IceAdapterLaunchException {
+        Optional<Path> file = settings.accessTokenFile();
+        if (file.isPresent()) {
+            try {
+                String token = Files.readString(file.get()).trim();
+                if (token.isEmpty()) {
+                    throw new IceAdapterLaunchException(
+                            "faf-pioneer access token file is empty: " + file.get());
+                }
+                return token;
+            } catch (IOException e) {
+                throw new IceAdapterLaunchException(
+                        "cannot read the faf-pioneer access token file "
+                                + file.get()
+                                + ": "
+                                + e.getMessage(),
+                        e);
+            }
+        }
+        return accessToken
+                .get()
+                .filter(token -> !token.isBlank())
+                .orElseThrow(
+                        () ->
+                                new IceAdapterLaunchException(
+                                        "faf-pioneer needs an access token: set"
+                                                + " --ice-adapter-access-token-file, or run it in"
+                                                + " a lobby session"));
+    }
+
+    /**
+     * The argument list as it may be logged: the value after {@code --access-token} replaced.
+     *
+     * @param argv the argument list
+     * @return a copy with the token redacted
+     */
+    static List<String> redacted(final List<String> argv) {
+        List<String> copy = new ArrayList<>(argv);
+        for (int i = 0; i < copy.size() - 1; i++) {
+            if ("--access-token".equals(copy.get(i))) {
+                copy.set(i + 1, REDACTED);
+            }
+        }
+        return copy;
     }
 
     /** Best-effort creation of the per-child log directory; a failure here is not fatal. */

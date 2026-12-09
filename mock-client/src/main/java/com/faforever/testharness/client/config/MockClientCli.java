@@ -4,6 +4,7 @@ import com.faforever.testharness.client.cli.ExitCodes;
 import com.faforever.testharness.client.cli.IceSmokeCommand;
 import com.faforever.testharness.client.cli.LaunchGameCommand;
 import com.faforever.testharness.client.cli.LaunchIceCommand;
+import com.faforever.testharness.client.cli.PairCommand;
 import com.faforever.testharness.client.cli.RunCommand;
 import com.faforever.testharness.client.cli.SessionCommand;
 import com.faforever.testharness.shared.logging.LoggingSetup;
@@ -72,6 +73,7 @@ import picocli.CommandLine.Spec;
             LaunchGameCommand.class,
             IceSmokeCommand.class,
             SessionCommand.class,
+            PairCommand.class,
         })
 public final class MockClientCli implements Callable<Integer> {
 
@@ -366,6 +368,95 @@ public final class MockClientCli implements Callable<Integer> {
                             + "when a peer connects or its match goes live, whichever is first.")
     private int mockGameCrashAfterSeconds;
 
+    /**
+     * Which ICE adapter {@code --ice-adapter-binary-path} is: {@code java} (faf-ice-adapter, the
+     * default) or {@code pioneer} (faf-pioneer). Kept as text and read by {@link
+     * IceAdapterFlavour#parse}, so a typo is a usage error naming the accepted values.
+     */
+    @Option(
+            names = "--ice-adapter-flavour",
+            scope = ScopeType.INHERIT,
+            defaultValue = "java",
+            description =
+                    "Which ICE adapter --ice-adapter-binary-path is: java (faf-ice-adapter, "
+                            + "driven over JSON-RPC) or pioneer (faf-pioneer, driven over the "
+                            + "GPGNet connection it opens to the client on "
+                            + "--ice-adapter-rpc-port) (default: ${DEFAULT-VALUE}).")
+    private String iceAdapterFlavour;
+
+    /** The faf-icebreaker API root a pioneer adapter signals through. */
+    @Option(
+            names = "--icebreaker-api-root",
+            scope = ScopeType.INHERIT,
+            description =
+                    "faf-icebreaker API root a pioneer adapter signals through, passed as its "
+                            + "--api-root, e.g. https://api.faforever.xyz/ice. Required with "
+                            + "--ice-adapter-flavour=pioneer; unused by the Java adapter.")
+    private URI icebreakerApiRoot;
+
+    /** File holding the access token a pioneer adapter is launched with. */
+    @Option(
+            names = "--ice-adapter-access-token-file",
+            scope = ScopeType.INHERIT,
+            description =
+                    "File holding the access token a pioneer adapter exchanges for an icebreaker "
+                            + "session (its --access-token). Required by the no-lobby "
+                            + "diagnostics on pioneer; a lobby session uses its own lobby token "
+                            + "unless this is set.")
+    private Path iceAdapterAccessTokenFile;
+
+    /** Further arguments for the adapter's command line, separated by whitespace. */
+    @Option(
+            names = "--ice-adapter-extra-args",
+            scope = ScopeType.INHERIT,
+            description =
+                    "Further arguments appended to the adapter's command line, separated by "
+                            + "whitespace, e.g. "
+                            + "--ice-adapter-extra-args=--host-candidate-networks=127.0.0.0/8 "
+                            + "for pioneer. Write it with '=' so the value is not read as a flag.")
+    private String iceAdapterExtraArgs;
+
+    /** Milliseconds between the launched mock-game's peer-traffic rounds. */
+    @Option(
+            names = "--mock-game-send-interval-ms",
+            scope = ScopeType.INHERIT,
+            defaultValue = "" + MockClientConfig.DEFAULT_MOCK_GAME_SEND_INTERVAL_MS,
+            description =
+                    "Milliseconds between the launched mock-game's peer-traffic rounds, one "
+                            + "datagram per peer per round (default: ${DEFAULT-VALUE}).")
+    private int mockGameSendIntervalMs;
+
+    /** Size of the launched mock-game's peer datagrams. */
+    @Option(
+            names = "--mock-game-packet-bytes",
+            scope = ScopeType.INHERIT,
+            defaultValue = "" + MockClientConfig.DEFAULT_MOCK_GAME_PACKET_BYTES,
+            description =
+                    "Size of the launched mock-game's peer datagrams in bytes, 20 to 512 "
+                            + "(default: ${DEFAULT-VALUE}). Forged Alliance's are at most 512.")
+    private int mockGamePacketBytes;
+
+    /** Extra datagrams per peer the launched mock-game sends at every burst. */
+    @Option(
+            names = "--mock-game-burst-size",
+            scope = ScopeType.INHERIT,
+            defaultValue = "0",
+            description =
+                    "Extra datagrams the launched mock-game sends each peer back to back every "
+                            + "--mock-game-burst-interval-ms (default: ${DEFAULT-VALUE}, no "
+                            + "bursts).")
+    private int mockGameBurstSize;
+
+    /** Milliseconds between the launched mock-game's bursts. */
+    @Option(
+            names = "--mock-game-burst-interval-ms",
+            scope = ScopeType.INHERIT,
+            defaultValue = "" + MockClientConfig.DEFAULT_MOCK_GAME_BURST_INTERVAL_MS,
+            description =
+                    "Milliseconds between the launched mock-game's bursts (default: "
+                            + "${DEFAULT-VALUE}).")
+    private int mockGameBurstIntervalMs;
+
     /** Optional JSONL log file path. */
     @Option(
             names = "--log-file",
@@ -581,7 +672,27 @@ public final class MockClientCli implements Callable<Integer> {
                 buildQueueConfig(),
                 iceRelayDelayMs,
                 mockGameUdpDropPercent,
-                mockGameCrashAfterSeconds);
+                mockGameCrashAfterSeconds,
+                IceAdapterFlavour.parse(iceAdapterFlavour),
+                Optional.ofNullable(icebreakerApiRoot),
+                Optional.ofNullable(iceAdapterAccessTokenFile),
+                extraArgs(),
+                mockGameSendIntervalMs,
+                mockGamePacketBytes,
+                mockGameBurstSize,
+                mockGameBurstIntervalMs);
+    }
+
+    /**
+     * {@code --ice-adapter-extra-args} split into arguments.
+     *
+     * @return the arguments, empty when the option is unset or blank
+     */
+    private List<String> extraArgs() {
+        if (iceAdapterExtraArgs == null || iceAdapterExtraArgs.isBlank()) {
+            return List.of();
+        }
+        return List.of(iceAdapterExtraArgs.trim().split("\\s+"));
     }
 
     /**
@@ -857,6 +968,21 @@ public final class MockClientCli implements Callable<Integer> {
      *     ports are equal, or an adapter-relevant value is blank
      */
     public IceAdapterSettings toValidatedAdapterSettings(final CommandSpec callerSpec) {
+        return toValidatedAdapterSettings(callerSpec, true);
+    }
+
+    /**
+     * {@link #toValidatedAdapterSettings(CommandSpec)} for a command that hands each pioneer its
+     * own token file, as {@code pair} does, so {@code --ice-adapter-access-token-file} is not
+     * required.
+     *
+     * @param callerSpec the {@link CommandSpec} of the command requesting validation
+     * @param needsTokenFile whether pioneer needs {@code --ice-adapter-access-token-file}
+     * @return the validated adapter settings
+     * @throws CommandLine.ParameterException as {@link #toValidatedAdapterSettings(CommandSpec)}
+     */
+    public IceAdapterSettings toValidatedAdapterSettings(
+            final CommandSpec callerSpec, final boolean needsTokenFile) {
         List<String> problems = new ArrayList<>();
         checkPort(problems, "--ice-adapter-rpc-port", iceAdapterRpcPort);
         checkPort(problems, "--ice-adapter-gpg-net-port", iceAdapterGpgNetPort);
@@ -875,6 +1001,30 @@ public final class MockClientCli implements Callable<Integer> {
         if (logLevel == null || logLevel.isBlank()) {
             problems.add("--log-level must not be blank");
         }
+        IceAdapterFlavour flavour = IceAdapterFlavour.JAVA;
+        try {
+            flavour = IceAdapterFlavour.parse(iceAdapterFlavour);
+        } catch (IllegalArgumentException e) {
+            problems.add(e.getMessage());
+        }
+        if (flavour == IceAdapterFlavour.PIONEER) {
+            // The diagnostics have no lobby, so nothing else can hand pioneer a token or a
+            // game id, and pioneer refuses to start without either.
+            if (icebreakerApiRoot == null) {
+                problems.add("--ice-adapter-flavour=pioneer needs --icebreaker-api-root");
+            }
+            if (needsTokenFile && iceAdapterAccessTokenFile == null) {
+                problems.add(
+                        "--ice-adapter-flavour=pioneer needs --ice-adapter-access-token-file"
+                                + " when there is no lobby session to take a token from");
+            }
+            if (iceAdapterGameId < 1) {
+                problems.add(
+                        "--ice-adapter-flavour=pioneer needs a positive --ice-adapter-game-id,"
+                                + " the game its access token was issued for; got "
+                                + iceAdapterGameId);
+            }
+        }
         if (!problems.isEmpty()) {
             throw new CommandLine.ParameterException(
                     callerSpec.commandLine(), String.join("; ", problems));
@@ -891,7 +1041,11 @@ public final class MockClientCli implements Callable<Integer> {
                             : OptionalInt.of(playerIdOverride),
                     playerLogin,
                     logLevel,
-                    Optional.ofNullable(logFile));
+                    Optional.ofNullable(logFile),
+                    flavour,
+                    Optional.ofNullable(icebreakerApiRoot),
+                    Optional.ofNullable(iceAdapterAccessTokenFile),
+                    extraArgs());
         } catch (IllegalArgumentException | NullPointerException e) {
             throw new CommandLine.ParameterException(callerSpec.commandLine(), e.getMessage(), e);
         }
@@ -930,6 +1084,15 @@ public final class MockClientCli implements Callable<Integer> {
                     "--mock-game-udp-drop-percent must be between 0 and 100; got "
                             + mockGameUdpDropPercent);
         }
+        String trafficProblem =
+                MockClientConfig.mockGameTrafficProblem(
+                        mockGameSendIntervalMs,
+                        mockGamePacketBytes,
+                        mockGameBurstSize,
+                        mockGameBurstIntervalMs);
+        if (trafficProblem != null) {
+            problems.add(trafficProblem);
+        }
         // Checked here rather than on the record, matching toValidatedAdapterSettings: the
         // full-session path accepts a blank level, and this must not change what run accepts.
         if (logLevel == null || logLevel.isBlank()) {
@@ -959,7 +1122,11 @@ public final class MockClientCli implements Callable<Integer> {
                     // "neither command's behaviour changes".
                     buildHostConfig().map(GameHostConfig::gameOptions).orElseGet(Map::of),
                     logLevel,
-                    Optional.ofNullable(logFile));
+                    Optional.ofNullable(logFile),
+                    mockGameSendIntervalMs,
+                    mockGamePacketBytes,
+                    mockGameBurstSize,
+                    mockGameBurstIntervalMs);
         } catch (IllegalArgumentException | NullPointerException e) {
             throw new CommandLine.ParameterException(callerSpec.commandLine(), e.getMessage(), e);
         }

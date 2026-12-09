@@ -4,6 +4,7 @@ import com.faforever.testharness.client.config.GameHostConfig;
 import com.faforever.testharness.client.config.GameJoinConfig;
 import com.faforever.testharness.client.config.GameQueueConfig;
 import com.faforever.testharness.client.config.MockClientConfig;
+import com.faforever.testharness.client.ice.AdapterConnections;
 import com.faforever.testharness.client.ice.GpgNetForwarder;
 import com.faforever.testharness.client.ice.IceAdapterConnection;
 import com.faforever.testharness.client.ice.IceEventLogger;
@@ -235,7 +236,7 @@ public final class MockClientLifecycle {
         this(
                 config,
                 session,
-                new IceAdapterConnection(config.iceAdapterRpcPort()),
+                AdapterConnections.forConfig(config),
                 new MockGameLauncher(config),
                 new IceAdapterLauncher(config),
                 teardown);
@@ -786,7 +787,7 @@ public final class MockClientLifecycle {
      *     state machine tracks the same outcome as events.
      */
     public CompletableFuture<SessionState> start(TokenSource source) {
-        CompletableFuture<SessionState> result = session.start(source);
+        CompletableFuture<SessionState> result = session.start(iceLauncher.sharingToken(source));
         result.whenComplete(
                 (state, err) -> {
                     if (err == null) {
@@ -1236,7 +1237,7 @@ public final class MockClientLifecycle {
             LaunchIdentity identity =
                     new LaunchIdentity(
                             sessionIdentity.id(), sessionIdentity.login(), gameConfig.uid());
-            SubprocessManager iceAdapter = iceLauncher.start(identity);
+            SubprocessManager iceAdapter = iceLauncher.start(identity, iceConnection);
             // Register adapter for teardown.
             teardown.registerAdapterProcess(iceAdapter);
             // WBS-3.1.2.5: single ownership of the adapter process exit in the R26 pattern —

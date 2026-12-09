@@ -18,7 +18,11 @@
 #
 # Reads from the job's environment: PEERS; TOKENS, a directory holding one pre-signed access token
 # per peer as <name>.txt; LOBBY_URL; and one unique_id source, FAF_UID_BINARY or UNIQUE_ID. Takes
-# the adapter jar downloadIceAdapter wrote and the two shadow jars from GITHUB_WORKSPACE. Exits with
+# the adapter jar downloadIceAdapter wrote and the two shadow jars from GITHUB_WORKSPACE.
+#
+# ICE_ADAPTER_FLAVOUR=pioneer runs the session on faf-pioneer instead of the Java adapter: it then
+# needs PIONEER_BINARY, the faf-pioneer executable, and ICEBREAKER_API_ROOT, the faf-icebreaker it
+# signals through. Each peer's adapter is given that peer's lobby token, as the real client does. Exits with
 # the session's own code: 0 when it passed, 70 when a checkpoint failed or a process outlived
 # teardown, 2 for a bad invocation. It also exits 2, before anything starts, when the work directory
 # already holds files, the environment is incomplete, the token files do not match PEERS, or a jar
@@ -76,6 +80,32 @@ fi
 # print a directory into the result.
 token_dir=$(CDPATH='' cd -- "$TOKENS" && pwd)
 
+# The adapter, and how the client drives it. Unset or java is the Java adapter, as before.
+case "${ICE_ADAPTER_FLAVOUR:-java}" in
+    java)
+        adapter=(--ice-adapter-binary-path="$GITHUB_WORKSPACE/faf-ice-adapter.jar")
+        ;;
+    pioneer)
+        if [ -z "${PIONEER_BINARY:-}" ] || [ -z "${ICEBREAKER_API_ROOT:-}" ]; then
+            echo "::error::ICE_ADAPTER_FLAVOUR=pioneer needs PIONEER_BINARY and ICEBREAKER_API_ROOT"
+            exit 2
+        fi
+        if [ ! -x "$PIONEER_BINARY" ]; then
+            echo "::error::PIONEER_BINARY is $PIONEER_BINARY, which is not an executable file"
+            exit 2
+        fi
+        adapter=(
+            --ice-adapter-flavour=pioneer
+            --ice-adapter-binary-path="$PIONEER_BINARY"
+            --icebreaker-api-root="$ICEBREAKER_API_ROOT"
+        )
+        ;;
+    *)
+        echo "::error::ICE_ADAPTER_FLAVOUR is ${ICE_ADAPTER_FLAVOUR}; use java or pioneer"
+        exit 2
+        ;;
+esac
+
 # One variable for every peer, because they have to agree: `session` refuses a run that mixes the
 # two credential channels, so naming the flag once makes that structural.
 CREDENTIAL_FLAG=--peer-access-token-file
@@ -116,7 +146,7 @@ cd "$work"
 exec java -jar "$client" \
     "${lobby[@]}" \
     "${uid[@]}" \
-    --ice-adapter-binary-path="$GITHUB_WORKSPACE/faf-ice-adapter.jar" \
+    "${adapter[@]}" \
     --mock-game-binary-path="$game" \
     session \
         --peers="$PEERS" \

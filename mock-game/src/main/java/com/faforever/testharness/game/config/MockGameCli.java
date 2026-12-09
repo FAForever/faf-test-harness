@@ -1,5 +1,6 @@
 package com.faforever.testharness.game.config;
 
+import com.faforever.testharness.game.net.GameDatagram;
 import java.io.PrintStream;
 import java.util.HashMap;
 import java.util.Map;
@@ -34,7 +35,8 @@ import picocli.CommandLine.ParameterException;
  * --gpgnet-port <port> --lobby-port <port> --player-id <id> --player-login <login>
  * --game-uid <uid> [--game-option <k=v>]... [--launch-delay-seconds <seconds>]
  * [--lobby-timeout-seconds <seconds>] [--udp-drop-percent <0-100>]
- * [--crash-after-seconds <seconds>]
+ * [--crash-after-seconds <seconds>] [--send-interval-ms <ms>] [--packet-bytes <20-512>]
+ * [--burst-size <n>] [--burst-interval-ms <ms>]
  * }</pre>
  *
  * <p>Failures throw picocli's {@link ParameterException}. {@link #parseOrReport(String[],
@@ -171,6 +173,47 @@ public final class MockGameCli {
                             + "while there is a session to lose.")
     private int crashAfterSeconds;
 
+    /**
+     * Milliseconds between regular peer-traffic rounds. The default is the cadence the game has
+     * always used.
+     */
+    @Option(
+            names = "--send-interval-ms",
+            defaultValue = "" + MockGameConfig.DEFAULT_SEND_INTERVAL_MILLIS,
+            description =
+                    "Milliseconds between peer-traffic rounds, one datagram per peer per round "
+                            + "(default: ${DEFAULT-VALUE}).")
+    private int sendIntervalMillis;
+
+    /** Size of every peer datagram; the default is the bare header the game has always sent. */
+    @Option(
+            names = "--packet-bytes",
+            defaultValue = "" + MockGameConfig.DEFAULT_PACKET_BYTES,
+            description =
+                    "Size of every peer datagram in bytes, "
+                            + GameDatagram.BYTES
+                            + " to "
+                            + GameDatagram.MAX_BYTES
+                            + " (default: ${DEFAULT-VALUE}). Forged Alliance's packets are at "
+                            + "most 512 bytes.")
+    private int packetBytes;
+
+    /** Extra datagrams per peer sent back to back at every burst; zero sends no bursts. */
+    @Option(
+            names = "--burst-size",
+            defaultValue = "0",
+            description =
+                    "Extra datagrams sent to each peer back to back every --burst-interval-ms, "
+                            + "as a busy game does (default: ${DEFAULT-VALUE}, no bursts).")
+    private int burstSize;
+
+    /** Milliseconds between bursts; read only when bursts are on. */
+    @Option(
+            names = "--burst-interval-ms",
+            defaultValue = "" + MockGameConfig.DEFAULT_BURST_INTERVAL_MILLIS,
+            description = "Milliseconds between bursts (default: ${DEFAULT-VALUE}).")
+    private int burstIntervalMillis;
+
     /** Instantiated only by {@link #parseArgs(String[])}. */
     private MockGameCli() {}
 
@@ -228,7 +271,11 @@ public final class MockGameCli {
                 cli.launchDelaySeconds,
                 cli.lobbyTimeoutSeconds,
                 cli.udpDropPercent,
-                cli.crashAfterSeconds);
+                cli.crashAfterSeconds,
+                cli.sendIntervalMillis,
+                cli.packetBytes,
+                cli.burstSize,
+                cli.burstIntervalMillis);
     }
 
     /**
@@ -325,6 +372,30 @@ public final class MockGameCli {
         if (udpDropPercent < 0 || udpDropPercent > MAX_PERCENT) {
             throw new ParameterException(
                     commandLine, "--udp-drop-percent must be between 0 and 100: " + udpDropPercent);
+        }
+        if (sendIntervalMillis < 1) {
+            throw new ParameterException(
+                    commandLine, "--send-interval-ms must be positive: " + sendIntervalMillis);
+        }
+        if (packetBytes < GameDatagram.BYTES || packetBytes > GameDatagram.MAX_BYTES) {
+            throw new ParameterException(
+                    commandLine,
+                    "--packet-bytes must be between "
+                            + GameDatagram.BYTES
+                            + " and "
+                            + GameDatagram.MAX_BYTES
+                            + ": "
+                            + packetBytes);
+        }
+        if (burstSize < 0) {
+            throw new ParameterException(
+                    commandLine, "--burst-size must not be negative: " + burstSize);
+        }
+        if (burstSize > 0 && burstIntervalMillis < 1) {
+            throw new ParameterException(
+                    commandLine,
+                    "--burst-interval-ms must be positive when --burst-size is set: "
+                            + burstIntervalMillis);
         }
     }
 

@@ -286,6 +286,22 @@ public class MockGameLauncher {
             argv.add("--crash-after-seconds");
             argv.add(Integer.toString(settings.mockGameCrashAfterSeconds()));
         }
+        // The traffic shape, each only when it differs from mock-game's own default, for the
+        // reason the drop percentage gives: a run that asks for nothing launches as it always did.
+        if (settings.sendIntervalMs() != MockClientConfig.DEFAULT_MOCK_GAME_SEND_INTERVAL_MS) {
+            argv.add("--send-interval-ms");
+            argv.add(Integer.toString(settings.sendIntervalMs()));
+        }
+        if (settings.packetBytes() != MockClientConfig.DEFAULT_MOCK_GAME_PACKET_BYTES) {
+            argv.add("--packet-bytes");
+            argv.add(Integer.toString(settings.packetBytes()));
+        }
+        if (settings.burstSize() > 0) {
+            argv.add("--burst-size");
+            argv.add(Integer.toString(settings.burstSize()));
+            argv.add("--burst-interval-ms");
+            argv.add(Integer.toString(settings.burstIntervalMs()));
+        }
         return argv;
     }
 }
